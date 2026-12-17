@@ -72,6 +72,7 @@
 	display: flex;
 	border-bottom: 1px solid var(--background-modifier-border);
 	padding: 0 8px;
+	overflow-x: auto;
 }
 
 .arcadia-hub-tab {
@@ -83,6 +84,21 @@
 	font-size: var(--font-ui-small);
 	border-bottom: 2px solid transparent;
 	transition: color 0.15s, border-color 0.15s;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+.arcadia-hub-tab-lock {
+	display: inline-flex;
+	color: var(--text-faint);
+}
+
+.arcadia-hub-tab-lock svg {
+	width: 12px;
+	height: 12px;
 }
 
 .arcadia-hub-tab:hover {
@@ -508,4 +524,126 @@
 	justify-content: flex-end;
 	gap: 8px;
 	margin-top: 16px;
+}
+
+
+/* ===== Premium: locked panel ===== */
+.arcadia-hub-locked {
+	text-align: center;
+	padding: 24px 12px;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 8px;
+}
+
+.arcadia-hub-locked-icon {
+	color: var(--text-muted);
+}
+
+.arcadia-hub-locked-title {
+	margin: 0;
+	font-weight: var(--font-semibold);
+}
+
+.arcadia-hub-locked p {
+	margin: 0;
+	max-width: 320px;
+}
+
+.arcadia-hub-summary {
+	margin-bottom: 6px;
+}
+
+/* ===== Premium: Actions runs ===== */
+.arcadia-hub-run-item {
+	padding: 8px;
+	border-bottom: 1px solid var(--background-modifier-border);
+	border-left: 3px solid transparent;
+}
+
+.arcadia-hub-run-item:last-child {
+	border-bottom: none;
+}
+
+.arcadia-hub-run-success {
+	border-left-color: var(--color-green);
+}
+
+.arcadia-hub-run-failure {
+	border-left-color: var(--color-red);
+}
+
+.arcadia-hub-run-running {
+	border-left-color: var(--color-yellow);
+}
+
+.arcadia-hub-run-neutral {
+	border-left-color: var(--text-faint);
+}
+
+.arcadia-hub-run-header {
+	display: flex;
+	align-items: baseline;
+	gap: 6px;
+}
+
+.arcadia-hub-run-name {
+	font-weight: var(--font-semibold);
+	word-break: break-word;
+}
+
+.arcadia-hub-run-title {
+	margin-top: 2px;
+	color: var(--text-muted);
+	word-break: break-word;
+}
+
+.arcadia-hub-run-status {
+	font-size: 10px;
+	padding: 1px 6px;
+	border-radius: 10px;
+	font-weight: var(--font-semibold);
+	flex-shrink: 0;
+	text-transform: capitalize;
+	background: var(--background-modifier-hover);
+	color: var(--text-muted);
+}
+
+.arcadia-hub-run-status-success {
+	background: var(--color-green);
+	color: #fff;
+}
+
+.arcadia-hub-run-status-failure {
+	background: var(--color-red);
+	color: #fff;
+}
+
+.arcadia-hub-run-status-running {
+	background: var(--color-yellow);
+	color: #000;
+}
+
+/* ===== Premium: multi-repo overview ===== */
+.arcadia-hub-overview-name {
+	flex: 1;
+	color: var(--text-normal);
+	text-decoration: none;
+	cursor: pointer;
+}
+
+.arcadia-hub-overview-name:hover {
+	color: var(--text-accent);
+	text-decoration: underline;
+}
+
+.arcadia-hub-overview-remove {
+	padding: 2px;
+}
+
+.arcadia-hub-overview-latest {
+	margin-top: 4px;
+	font-size: var(--font-ui-smaller);
+	word-break: break-word;
 }

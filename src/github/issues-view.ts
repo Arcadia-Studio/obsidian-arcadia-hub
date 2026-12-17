@@ -2,6 +2,7 @@ import { MarkdownRenderer, Component } from "obsidian";
 import type ArcadiaHubPlugin from "../main";
 import { GitHubIssue } from "../types";
 import { applyLabelColor, formatRelativeDate } from "../utils";
+import { PREMIUM_FEATURES } from "../premium";
 
 export class IssuesView {
 	private plugin: ArcadiaHubPlugin;
@@ -131,6 +132,7 @@ export class IssuesView {
 		const listEl = this.containerEl.querySelector(".arcadia-hub-issue-list");
 		if (!listEl) return;
 		listEl.empty();
+		const repo = this.plugin.getActiveRepo();
 
 		if (this.markdownComponent) this.component.removeChild(this.markdownComponent);
 		const markdownComponent = this.component.addChild(new Component());
@@ -239,6 +241,24 @@ export class IssuesView {
 				openLink.addEventListener("click", (e) => {
 					e.preventDefault();
 					window.open(issue.url, "_blank");
+				});
+
+				// Premium: issue-to-note sync
+				const saveBtn = actions.createEl("button", {
+					text: this.plugin.isPremium() ? "Save as note" : "Save as note (premium)",
+					cls: "arcadia-hub-btn arcadia-hub-btn-small",
+				});
+				saveBtn.addEventListener("click", () => {
+					const save = (): void => {
+						saveBtn.disabled = true;
+						void this.plugin.issueNotes
+							.importIssue({ repo, number: issue.number })
+							.then(async (file) => {
+								if (file) await this.plugin.openFile(file);
+							})
+							.finally(() => { saveBtn.disabled = false; });
+					};
+					if (this.plugin.requirePremium(PREMIUM_FEATURES.issueNotes, save)) save();
 				});
 			}
 		}
