@@ -61,7 +61,14 @@ export async function validateLicense(licenseKey: string, instanceName = 'obsidi
 		return { status: null, offline: true };
 	}
 
-	if (data && data.valid) {
+	// A reply without a boolean "valid" field (an HTML error page, a proxy or
+	// captive portal, a retired endpoint) is not a verdict on the key, so treat
+	// it like an outage instead of revoking a paid license.
+	if (!data || typeof data.valid !== 'boolean') {
+		return { status: null, offline: true };
+	}
+
+	if (data.valid) {
 		return {
 			status: {
 				valid: true,

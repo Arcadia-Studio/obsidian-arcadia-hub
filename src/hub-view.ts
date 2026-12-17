@@ -1,4 +1,4 @@
-import { ItemView, WorkspaceLeaf, setIcon } from "obsidian";
+import { Component, ItemView, WorkspaceLeaf, setIcon } from "obsidian";
 import type ArcadiaHubPlugin from "./main";
 import { HubTab } from "./types";
 import { IssuesView } from "./github/issues-view";
@@ -11,6 +11,10 @@ export class HubView extends ItemView {
 	plugin: ArcadiaHubPlugin;
 	private activeTab: HubTab = "issues";
 	private contentArea: HTMLElement | null = null;
+	private repoDisplay: HTMLElement | null = null;
+	private statusDot: HTMLElement | null = null;
+	/** Owns everything the current tab renders (e.g. Markdown children); replaced on every render. */
+	private tabComponent: Component | null = null;
 	private issuesView: IssuesView | null = null;
 	private prView: PRView | null = null;
 	private reposView: ReposView | null = null;
@@ -33,7 +37,7 @@ export class HubView extends ItemView {
 	}
 
 	async onOpen(): Promise<void> {
-		const container = this.containerEl.children[1] as HTMLElement;
+		const container = this.contentEl;
 		container.empty();
 		container.addClass("arcadia-hub-container");
 
@@ -45,16 +49,9 @@ export class HubView extends ItemView {
 		titleRow.createEl("h3", { text: "Arcadia Hub", cls: "arcadia-hub-title" });
 
 		// Connection status
-		const statusDot = titleRow.createSpan({
+		this.statusDot = titleRow.createSpan({
 			cls: "arcadia-hub-status-dot",
 		});
-		if (this.plugin.githubAPI.isConfigured()) {
-			statusDot.addClass("is-connected");
-			statusDot.setAttribute("aria-label", "GitHub connected");
-		} else {
-			statusDot.addClass("is-disconnected");
-			statusDot.setAttribute("aria-label", "GitHub not configured");
-		}
 
 		// Refresh button
 		const refreshBtn = titleRow.createEl("button", {
@@ -65,14 +62,8 @@ export class HubView extends ItemView {
 		refreshBtn.addEventListener("click", () => { void this.refresh(); });
 
 		// Active repo display
-		const repoDisplay = header.createDiv({ cls: "arcadia-hub-active-repo" });
-		const activeRepo = this.plugin.getActiveRepo();
-		if (activeRepo) {
-			repoDisplay.createSpan({
-				text: activeRepo,
-				cls: "arcadia-hub-repo-badge",
-			});
-		}
+		this.repoDisplay = header.createDiv({ cls: "arcadia-hub-active-repo" });
+		this.renderHeaderState();
 
 		// Tab bar
 		const tabBar = container.createDiv({ cls: "arcadia-hub-tab-bar" });
@@ -109,37 +100,71 @@ export class HubView extends ItemView {
 		await this.renderActiveTab();
 	}
 
+	/**
+	 * Updates the connection dot and the active repo badge, which change when
+	 * the token is edited or a repo is set active.
+	 */
+	private renderHeaderState(): void {
+		if (this.statusDot) {
+			const connected = this.plugin.githubAPI.isConfigured();
+			this.statusDot.toggleClass("is-connected", connected);
+			this.statusDot.toggleClass("is-disconnected", !connected);
+			this.statusDot.setAttribute(
+				"aria-label",
+				connected ? "GitHub connected" : "GitHub not configured"
+			);
+		}
+		if (!this.repoDisplay) return;
+		this.repoDisplay.empty();
+		const activeRepo = this.plugin.getActiveRepo();
+		if (activeRepo) {
+			this.repoDisplay.createSpan({
+				text: activeRepo,
+				cls: "arcadia-hub-repo-badge",
+			});
+		}
+	}
+
 	private async renderActiveTab(): Promise<void> {
 		if (!this.contentArea) return;
 		this.contentArea.empty();
+		this.renderHeaderState();
+
+		// Unload whatever the previous tab rendered before building the new one
+		if (this.tabComponent) this.removeChild(this.tabComponent);
+		const tabComponent = this.addChild(new Component());
+		this.tabComponent = tabComponent;
 
 		switch (this.activeTab) {
 			case "issues":
-				this.issuesView = new IssuesView(this.plugin, this.contentArea, this);
+				this.issuesView = new IssuesView(this.plugin, this.contentArea, tabComponent);
 				await this.issuesView.render();
 				break;
 			case "prs":
-				this.prView = new PRView(this.plugin, this.contentArea, this);
+				this.prView = new PRView(this.plugin, this.contentArea, tabComponent);
 				await this.prView.render();
 				break;
 			case "repos":
-				this.reposView = new ReposView(this.plugin, this.contentArea, this);
+				this.reposView = new ReposView(this.plugin, this.contentArea, tabComponent);
 				await this.reposView.render();
 				break;
 		}
 	}
 
-	async refresh(): Promise<void> {
-		this.plugin.githubAPI.clearCache();
+	async refresh(clearCache = true): Promise<void> {
+		if (clearCache) this.plugin.githubAPI.clearCache();
 		await this.renderActiveTab();
 	}
 
 	async onClose(): Promise<void> {
-		// Cleanup - no async operations needed
+		// Child components (including tabComponent) are unloaded with the view
 		this.issuesView = null;
 		this.prView = null;
 		this.reposView = null;
 		this.contentArea = null;
+		this.repoDisplay = null;
+		this.statusDot = null;
+		this.tabComponent = null;
 		await Promise.resolve();
 	}
 }

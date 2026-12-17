@@ -7,6 +7,8 @@ export class ReposView {
 	private containerEl: HTMLElement;
 	private component: Component;
 	private repos: GitHubRepo[] = [];
+	/** Wrapper this view renders into, so a late response never draws over another tab. */
+	private listEl: HTMLElement | null = null;
 
 	constructor(plugin: ArcadiaHubPlugin, containerEl: HTMLElement, component: Component) {
 		this.plugin = plugin;
@@ -25,14 +27,19 @@ export class ReposView {
 			return;
 		}
 
-		this.containerEl.createDiv({ cls: "arcadia-hub-loading", text: "Loading repositories..." });
+		const listEl = this.containerEl.createDiv({ cls: "arcadia-hub-repo-list" });
+		this.listEl = listEl;
+		listEl.createDiv({ cls: "arcadia-hub-loading", text: "Loading repositories..." });
 
 		try {
-			this.repos = await this.plugin.githubAPI.getRepos();
+			const repos = await this.plugin.githubAPI.getRepos();
+			if (this.listEl !== listEl || !listEl.isConnected) return;
+			this.repos = repos;
 			this.renderRepoList();
 		} catch (err) {
-			this.containerEl.empty();
-			this.containerEl.createEl("p", {
+			if (this.listEl !== listEl || !listEl.isConnected) return;
+			listEl.empty();
+			listEl.createEl("p", {
 				text: `Error: ${(err as Error).message}`,
 				cls: "arcadia-hub-error",
 			});
@@ -40,10 +47,12 @@ export class ReposView {
 	}
 
 	private renderRepoList(): void {
-		this.containerEl.empty();
+		const listEl = this.listEl;
+		if (!listEl || !listEl.isConnected) return;
+		listEl.empty();
 
 		if (this.repos.length === 0) {
-			this.containerEl.createEl("p", {
+			listEl.createEl("p", {
 				text: "No repositories found.",
 				cls: "arcadia-hub-empty-state",
 			});
@@ -54,7 +63,7 @@ export class ReposView {
 
 		for (const repo of this.repos) {
 			const isActive = repo.fullName === activeRepo;
-			const item = this.containerEl.createDiv({
+			const item = listEl.createDiv({
 				cls: `arcadia-hub-repo-item ${isActive ? "is-active" : ""}`,
 			});
 

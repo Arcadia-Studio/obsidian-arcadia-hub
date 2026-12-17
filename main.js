@@ -31,6 +31,7 @@ module.exports = __toCommonJS(main_exports);
 var import_obsidian7 = require("obsidian");
 
 // src/types.ts
+var MAX_AUTO_REFRESH_MINUTES = 24 * 60;
 var DEFAULT_SETTINGS = {
   githubToken: "",
   defaultRepo: "",
@@ -74,7 +75,10 @@ async function validateLicense(licenseKey, instanceName = "obsidian") {
   } catch (e) {
     return { status: null, offline: true };
   }
-  if (data && data.valid) {
+  if (!data || typeof data.valid !== "boolean") {
+    return { status: null, offline: true };
+  }
+  if (data.valid) {
     return {
       status: {
         valid: true,
@@ -134,10 +138,10 @@ var ArcadiaHubSettingTab = class extends import_obsidian2.PluginSettingTab {
         }
       })
     );
-    new import_obsidian2.Setting(containerEl).setName("Auto-refresh interval").setDesc("Minutes between automatic refreshes. Set to 0 for manual refresh only.").addText(
+    new import_obsidian2.Setting(containerEl).setName("Auto-refresh interval").setDesc("Minutes between automatic refreshes. Set to 0 for manual refresh only. Maximum 1440 (one day).").addText(
       (text) => text.setPlaceholder("0").setValue(String(this.plugin.settings.autoRefreshMinutes)).onChange((value) => {
         const num = parseInt(value, 10);
-        if (!isNaN(num) && num >= 0) {
+        if (!isNaN(num) && num >= 0 && num <= MAX_AUTO_REFRESH_MINUTES) {
           this.plugin.settings.autoRefreshMinutes = num;
           void this.plugin.saveSettings();
         }
@@ -205,6 +209,66 @@ var import_obsidian3 = require("obsidian");
 var GITHUB_API = "https://api.github.com";
 var CACHE_TTL_MS = 6e4;
 var RATE_LIMIT_NOTICE_COOLDOWN_MS = 5 * 6e4;
+var PAGE_SIZE = 100;
+var MAX_LIST_PAGES = 10;
+function mapRepo(r) {
+  return {
+    owner: r.owner.login,
+    name: r.name,
+    fullName: r.full_name,
+    description: r.description || "",
+    stars: r.stargazers_count,
+    openIssues: r.open_issues_count,
+    defaultBranch: r.default_branch,
+    url: r.html_url
+  };
+}
+function mapIssue(i) {
+  var _a;
+  return {
+    number: i.number,
+    title: i.title,
+    body: i.body || "",
+    state: i.state === "closed" ? "closed" : "open",
+    // The API may return labels as plain strings
+    labels: i.labels.map(
+      (l) => typeof l === "string" ? { name: l, color: "" } : { name: l.name, color: l.color }
+    ),
+    assignee: (_a = i.assignee) == null ? void 0 : _a.login,
+    createdAt: i.created_at,
+    updatedAt: i.updated_at,
+    commentsCount: i.comments,
+    url: i.html_url
+  };
+}
+function mapPR(p) {
+  var _a, _b;
+  let state;
+  if (p.merged_at) {
+    state = "merged";
+  } else {
+    state = p.state === "closed" ? "closed" : "open";
+  }
+  let reviewStatus = "none";
+  if (p.draft) {
+    reviewStatus = "draft";
+  } else if (p.requested_reviewers && p.requested_reviewers.length > 0) {
+    reviewStatus = "review requested";
+  }
+  return {
+    number: p.number,
+    title: p.title,
+    state,
+    // user is null for deleted ("ghost") accounts
+    author: (_b = (_a = p.user) == null ? void 0 : _a.login) != null ? _b : "ghost",
+    branch: p.head.ref,
+    baseBranch: p.base.ref,
+    createdAt: p.created_at,
+    updatedAt: p.updated_at,
+    reviewStatus,
+    url: p.html_url
+  };
+}
 var GitHubAPI = class {
   constructor(token) {
     this.cache = /* @__PURE__ */ new Map();
@@ -213,6 +277,8 @@ var GitHubAPI = class {
     this.token = token;
   }
   setToken(token) {
+    if (token === this.token)
+      return;
     this.token = token;
     this.clearCache();
   }
@@ -260,10 +326,12 @@ var GitHubAPI = class {
     } catch (e) {
       throw new Error("Could not reach GitHub. Check your internet connection.");
     }
-    const remaining = this.getHeader(response, "x-ratelimit-remaining");
-    if (remaining !== void 0) {
-      const parsed = parseInt(remaining, 10);
+    const remainingHeader = this.getHeader(response, "x-ratelimit-remaining");
+    let remaining = null;
+    if (remainingHeader !== void 0) {
+      const parsed = parseInt(remainingHeader, 10);
       if (!Number.isNaN(parsed)) {
+        remaining = parsed;
         this.rateLimitRemaining = parsed;
         const now = Date.now();
         if (parsed < 10 && response.status < 400 && now - this.lastRateLimitNotice > RATE_LIMIT_NOTICE_COOLDOWN_MS) {
@@ -280,7 +348,7 @@ var GitHubAPI = class {
       );
     }
     if (response.status === 403 || response.status === 429) {
-      if (this.rateLimitRemaining === 0) {
+      if (remaining === 0 || response.status === 429 || this.getHeader(response, "retry-after") !== void 0) {
         throw new Error(
           `GitHub rate limit exceeded. ${this.rateLimitResetMessage(response)}`
         );
@@ -309,6 +377,12 @@ var GitHubAPI = class {
     return void 0;
   }
   rateLimitResetMessage(response) {
+    var _a;
+    const retryAfter = parseInt((_a = this.getHeader(response, "retry-after")) != null ? _a : "", 10);
+    if (!Number.isNaN(retryAfter)) {
+      const minutes = Math.max(1, Math.ceil(retryAfter / 60));
+      return `Try again in about ${minutes} minute${minutes === 1 ? "" : "s"}.`;
+    }
     const reset = this.getHeader(response, "x-ratelimit-reset");
     const resetEpoch = reset !== void 0 ? parseInt(reset, 10) : NaN;
     if (!Number.isNaN(resetEpoch)) {
@@ -329,221 +403,118 @@ var GitHubAPI = class {
     }
     return "Unknown error";
   }
-  parseRepo(repo) {
+  /** Validates "owner/repo" and returns the encoded /repos/{owner}/{repo} API path. */
+  repoPath(repo) {
     const parts = repo.trim().split("/");
     if (parts.length !== 2 || !parts[0] || !parts[1]) {
       throw new Error(
         `Invalid repository format "${repo}". Expected owner/repo.`
       );
     }
-    return { owner: parts[0], name: parts[1] };
+    return `/repos/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`;
+  }
+  /**
+   * Fetches every page of a list endpoint (100 items per page), stopping at
+   * MAX_LIST_PAGES so a very large account cannot exhaust the rate limit.
+   */
+  async requestAllPages(path) {
+    const separator = path.includes("?") ? "&" : "?";
+    const all = [];
+    for (let page = 1; page <= MAX_LIST_PAGES; page++) {
+      const batch = await this.request(
+        `${path}${separator}per_page=${PAGE_SIZE}&page=${page}`
+      );
+      all.push(...batch);
+      if (batch.length < PAGE_SIZE)
+        break;
+    }
+    return all;
   }
   async getRepos() {
     const cacheKey = "repos";
     const cached = this.getCached(cacheKey);
     if (cached)
       return cached;
-    const raw = await this.request(
-      "/user/repos?per_page=100&sort=updated"
-    );
-    const repos = raw.map((r) => ({
-      owner: r.owner.login,
-      name: r.name,
-      fullName: r.full_name,
-      description: r.description || "",
-      stars: r.stargazers_count,
-      openIssues: r.open_issues_count,
-      defaultBranch: r.default_branch,
-      url: r.html_url
-    }));
+    const raw = await this.requestAllPages("/user/repos?sort=updated");
+    const repos = raw.map(mapRepo);
     this.setCache(cacheKey, repos);
     return repos;
   }
   async getRepoInfo(repo) {
-    const { owner, name } = this.parseRepo(repo);
     const cacheKey = `repo:${repo}`;
     const cached = this.getCached(cacheKey);
     if (cached)
       return cached;
-    const r = await this.request(`/repos/${owner}/${name}`);
-    const result = {
-      owner: r.owner.login,
-      name: r.name,
-      fullName: r.full_name,
-      description: r.description || "",
-      stars: r.stargazers_count,
-      openIssues: r.open_issues_count,
-      defaultBranch: r.default_branch,
-      url: r.html_url
-    };
+    const result = mapRepo(await this.request(this.repoPath(repo)));
     this.setCache(cacheKey, result);
     return result;
   }
   async getIssues(repo, state = "open", page = 1, perPage = 25) {
-    const { owner, name } = this.parseRepo(repo);
     const cacheKey = `issues:${repo}:${state}:${page}:${perPage}`;
     const cached = this.getCached(cacheKey);
     if (cached)
       return cached;
     const raw = await this.request(
-      `/repos/${owner}/${name}/issues?state=${state}&page=${page}&per_page=${perPage}&sort=updated`
+      `${this.repoPath(repo)}/issues?state=${state}&page=${page}&per_page=${perPage}&sort=updated`
     );
-    const issues = raw.filter((i) => !i.pull_request).map((i) => {
-      var _a;
-      return {
-        number: i.number,
-        title: i.title,
-        body: i.body || "",
-        state: i.state,
-        labels: i.labels.map((l) => ({ name: l.name, color: l.color })),
-        assignee: (_a = i.assignee) == null ? void 0 : _a.login,
-        createdAt: i.created_at,
-        updatedAt: i.updated_at,
-        commentsCount: i.comments,
-        url: i.html_url
-      };
-    });
+    const issues = raw.filter((i) => !i.pull_request).map(mapIssue);
     this.setCache(cacheKey, issues);
     return issues;
   }
   async getIssue(repo, issueNumber) {
-    var _a;
-    const { owner, name } = this.parseRepo(repo);
     const cacheKey = `issue:${repo}:${issueNumber}`;
     const cached = this.getCached(cacheKey);
     if (cached)
       return cached;
-    const i = await this.request(
-      `/repos/${owner}/${name}/issues/${issueNumber}`
+    const issue = mapIssue(
+      await this.request(`${this.repoPath(repo)}/issues/${issueNumber}`)
     );
-    const issue = {
-      number: i.number,
-      title: i.title,
-      body: i.body || "",
-      state: i.state,
-      labels: i.labels.map((l) => ({ name: l.name, color: l.color })),
-      assignee: (_a = i.assignee) == null ? void 0 : _a.login,
-      createdAt: i.created_at,
-      updatedAt: i.updated_at,
-      commentsCount: i.comments,
-      url: i.html_url
-    };
     this.setCache(cacheKey, issue);
     return issue;
   }
   async createIssue(repo, title, body, labels = []) {
-    var _a;
-    const { owner, name } = this.parseRepo(repo);
-    const i = await this.request(
-      `/repos/${owner}/${name}/issues`,
+    const raw = await this.request(
+      `${this.repoPath(repo)}/issues`,
       "POST",
       { title, body, labels }
     );
-    for (const key of this.cache.keys()) {
-      if (key.startsWith(`issues:${repo}`)) {
+    for (const key of Array.from(this.cache.keys())) {
+      if (key.startsWith(`issues:${repo}:`)) {
         this.cache.delete(key);
       }
     }
-    return {
-      number: i.number,
-      title: i.title,
-      body: i.body || "",
-      state: i.state,
-      labels: i.labels.map((l) => ({ name: l.name, color: l.color })),
-      assignee: (_a = i.assignee) == null ? void 0 : _a.login,
-      createdAt: i.created_at,
-      updatedAt: i.updated_at,
-      commentsCount: i.comments,
-      url: i.html_url
-    };
+    return mapIssue(raw);
   }
   async getLabels(repo) {
-    const { owner, name } = this.parseRepo(repo);
     const cacheKey = `labels:${repo}`;
     const cached = this.getCached(cacheKey);
     if (cached)
       return cached;
-    const raw = await this.request(
-      `/repos/${owner}/${name}/labels?per_page=100`
-    );
-    const labels = raw.map((l) => ({
-      name: l.name,
-      color: l.color
-    }));
+    const raw = await this.requestAllPages(`${this.repoPath(repo)}/labels`);
+    const labels = raw.map((l) => ({ name: l.name, color: l.color }));
     this.setCache(cacheKey, labels);
     return labels;
   }
   async getPullRequests(repo, state = "open") {
-    const { owner, name } = this.parseRepo(repo);
     const cacheKey = `prs:${repo}:${state}`;
     const cached = this.getCached(cacheKey);
     if (cached)
       return cached;
     const raw = await this.request(
-      `/repos/${owner}/${name}/pulls?state=${state}&per_page=50&sort=updated`
+      `${this.repoPath(repo)}/pulls?state=${state}&per_page=50&sort=updated`
     );
-    const prs = raw.map((p) => {
-      let prState;
-      if (p.merged_at) {
-        prState = "merged";
-      } else {
-        prState = p.state;
-      }
-      let reviewStatus = "none";
-      if (p.draft) {
-        reviewStatus = "draft";
-      } else if (p.requested_reviewers.length > 0) {
-        reviewStatus = "review requested";
-      }
-      return {
-        number: p.number,
-        title: p.title,
-        state: prState,
-        author: p.user.login,
-        branch: p.head.ref,
-        baseBranch: p.base.ref,
-        createdAt: p.created_at,
-        updatedAt: p.updated_at,
-        reviewStatus,
-        url: p.html_url
-      };
-    });
+    const prs = raw.map(mapPR);
     this.setCache(cacheKey, prs);
     return prs;
   }
   async getPR(repo, prNumber) {
-    const { owner, name } = this.parseRepo(repo);
     const cacheKey = `pr:${repo}:${prNumber}`;
     const cached = this.getCached(cacheKey);
     if (cached)
       return cached;
-    const p = await this.request(
-      `/repos/${owner}/${name}/pulls/${prNumber}`
+    const pr = mapPR(
+      await this.request(`${this.repoPath(repo)}/pulls/${prNumber}`)
     );
-    let prState;
-    if (p.merged_at) {
-      prState = "merged";
-    } else {
-      prState = p.state;
-    }
-    let reviewStatus = "none";
-    if (p.draft) {
-      reviewStatus = "draft";
-    } else if (p.requested_reviewers.length > 0) {
-      reviewStatus = "review requested";
-    }
-    const pr = {
-      number: p.number,
-      title: p.title,
-      state: prState,
-      author: p.user.login,
-      branch: p.head.ref,
-      baseBranch: p.base.ref,
-      createdAt: p.created_at,
-      updatedAt: p.updated_at,
-      reviewStatus,
-      url: p.html_url
-    };
     this.setCache(cacheKey, pr);
     return pr;
   }
@@ -557,8 +528,44 @@ var import_obsidian5 = require("obsidian");
 
 // src/github/issues-view.ts
 var import_obsidian4 = require("obsidian");
+
+// src/utils.ts
+var HEX_COLOR = /^[0-9a-f]{6}$/i;
+function applyLabelColor(el, color) {
+  if (!HEX_COLOR.test(color))
+    return;
+  const r = parseInt(color.substring(0, 2), 16);
+  const g = parseInt(color.substring(2, 4), 16);
+  const b = parseInt(color.substring(4, 6), 16);
+  const brightness = (r * 299 + g * 587 + b * 114) / 1e3;
+  el.setCssProps({
+    "--arcadia-hub-label-bg": `#${color}`,
+    "--arcadia-hub-label-fg": brightness > 128 ? "#000" : "#fff"
+  });
+}
+function formatRelativeDate(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime()))
+    return "";
+  const diffDays = Math.floor((Date.now() - date.getTime()) / (1e3 * 60 * 60 * 24));
+  if (diffDays <= 0)
+    return "today";
+  if (diffDays === 1)
+    return "yesterday";
+  if (diffDays < 30)
+    return `${diffDays}d ago`;
+  if (diffDays < 365)
+    return `${Math.floor(diffDays / 30)}mo ago`;
+  return `${Math.floor(diffDays / 365)}y ago`;
+}
+
+// src/github/issues-view.ts
 var IssuesView = class {
   constructor(plugin, containerEl, component) {
+    /** Parent for rendered issue bodies; replaced each time the list is redrawn. */
+    this.markdownComponent = null;
+    /** Incremented per load so a slow, superseded response is discarded. */
+    this.loadToken = 0;
     this.issues = [];
     this.expandedIssue = null;
     this.labelFilter = "";
@@ -626,18 +633,24 @@ var IssuesView = class {
     const repo = this.plugin.getActiveRepo();
     if (!repo)
       return;
+    const token = ++this.loadToken;
     listEl.empty();
     listEl.createDiv({ cls: "arcadia-hub-loading", text: "Loading issues..." });
     try {
       const state = this.showClosed ? "closed" : "open";
-      this.issues = await this.plugin.githubAPI.getIssues(
+      const issues = await this.plugin.githubAPI.getIssues(
         repo,
         state,
         this.currentPage,
         this.plugin.settings.issuesPerPage
       );
+      if (token !== this.loadToken || !listEl.isConnected)
+        return;
+      this.issues = issues;
       this.renderIssueList();
     } catch (err) {
+      if (token !== this.loadToken || !listEl.isConnected)
+        return;
       listEl.empty();
       listEl.createEl("p", {
         text: `Error: ${err.message}`,
@@ -657,6 +670,10 @@ var IssuesView = class {
     if (!listEl)
       return;
     listEl.empty();
+    if (this.markdownComponent)
+      this.component.removeChild(this.markdownComponent);
+    const markdownComponent = this.component.addChild(new import_obsidian4.Component());
+    this.markdownComponent = markdownComponent;
     let filtered = this.issues;
     if (this.labelFilter) {
       filtered = filtered.filter(
@@ -702,9 +719,7 @@ var IssuesView = class {
           text: label.name,
           cls: "arcadia-hub-label"
         });
-        badge.style.backgroundColor = `#${label.color}`;
-        const brightness = this.getLuminance(label.color);
-        badge.style.color = brightness > 128 ? "#000" : "#fff";
+        applyLabelColor(badge, label.color);
       }
       if (issue.assignee) {
         meta.createSpan({
@@ -716,21 +731,23 @@ var IssuesView = class {
         text: `${issue.commentsCount} comments`,
         cls: "arcadia-hub-comments"
       });
-      const date = new Date(issue.updatedAt);
       meta.createSpan({
-        text: this.formatDate(date),
+        text: formatRelativeDate(issue.updatedAt),
         cls: "arcadia-hub-date"
       });
       if (this.expandedIssue === issue.number) {
         const body = item.createDiv({ cls: "arcadia-hub-issue-body" });
         if (issue.body) {
-          void import_obsidian4.MarkdownRenderer.render(
+          import_obsidian4.MarkdownRenderer.render(
             this.plugin.app,
             issue.body,
             body,
             "",
-            this.component
-          );
+            markdownComponent
+          ).catch(() => {
+            body.empty();
+            body.setText(issue.body);
+          });
         } else {
           body.createEl("em", { text: "No description provided." });
         }
@@ -771,26 +788,6 @@ var IssuesView = class {
       }
     }
   }
-  getLuminance(hex) {
-    const r = parseInt(hex.substring(0, 2), 16);
-    const g = parseInt(hex.substring(2, 4), 16);
-    const b = parseInt(hex.substring(4, 6), 16);
-    return (r * 299 + g * 587 + b * 114) / 1e3;
-  }
-  formatDate(date) {
-    const now = new Date();
-    const diffMs = now.getTime() - date.getTime();
-    const diffDays = Math.floor(diffMs / (1e3 * 60 * 60 * 24));
-    if (diffDays === 0)
-      return "today";
-    if (diffDays === 1)
-      return "yesterday";
-    if (diffDays < 30)
-      return `${diffDays}d ago`;
-    if (diffDays < 365)
-      return `${Math.floor(diffDays / 30)}mo ago`;
-    return `${Math.floor(diffDays / 365)}y ago`;
-  }
 };
 
 // src/github/pr-view.ts
@@ -799,6 +796,8 @@ var PRView = class {
     this.prs = [];
     this.expandedPR = null;
     this.showState = "open";
+    /** Incremented per load so a slow, superseded response is discarded. */
+    this.loadToken = 0;
     this.plugin = plugin;
     this.containerEl = containerEl;
     this.component = component;
@@ -841,12 +840,18 @@ var PRView = class {
     const repo = this.plugin.getActiveRepo();
     if (!repo)
       return;
+    const token = ++this.loadToken;
     listEl.empty();
     listEl.createDiv({ cls: "arcadia-hub-loading", text: "Loading pull requests..." });
     try {
-      this.prs = await this.plugin.githubAPI.getPullRequests(repo, this.showState);
+      const prs = await this.plugin.githubAPI.getPullRequests(repo, this.showState);
+      if (token !== this.loadToken || !listEl.isConnected)
+        return;
+      this.prs = prs;
       this.renderPRList();
     } catch (err) {
+      if (token !== this.loadToken || !listEl.isConnected)
+        return;
       listEl.empty();
       listEl.createEl("p", {
         text: `Error: ${err.message}`,
@@ -912,9 +917,8 @@ var PRView = class {
           cls: "arcadia-hub-pr-review"
         });
       }
-      const date = new Date(pr.updatedAt);
       meta.createSpan({
-        text: this.formatDate(date),
+        text: formatRelativeDate(pr.updatedAt),
         cls: "arcadia-hub-date"
       });
       if (this.expandedPR === pr.number) {
@@ -940,26 +944,14 @@ var PRView = class {
       }
     }
   }
-  formatDate(date) {
-    const now = new Date();
-    const diffMs = now.getTime() - date.getTime();
-    const diffDays = Math.floor(diffMs / (1e3 * 60 * 60 * 24));
-    if (diffDays === 0)
-      return "today";
-    if (diffDays === 1)
-      return "yesterday";
-    if (diffDays < 30)
-      return `${diffDays}d ago`;
-    if (diffDays < 365)
-      return `${Math.floor(diffDays / 30)}mo ago`;
-    return `${Math.floor(diffDays / 365)}y ago`;
-  }
 };
 
 // src/github/repos-view.ts
 var ReposView = class {
   constructor(plugin, containerEl, component) {
     this.repos = [];
+    /** Wrapper this view renders into, so a late response never draws over another tab. */
+    this.listEl = null;
     this.plugin = plugin;
     this.containerEl = containerEl;
     this.component = component;
@@ -973,22 +965,32 @@ var ReposView = class {
       });
       return;
     }
-    this.containerEl.createDiv({ cls: "arcadia-hub-loading", text: "Loading repositories..." });
+    const listEl = this.containerEl.createDiv({ cls: "arcadia-hub-repo-list" });
+    this.listEl = listEl;
+    listEl.createDiv({ cls: "arcadia-hub-loading", text: "Loading repositories..." });
     try {
-      this.repos = await this.plugin.githubAPI.getRepos();
+      const repos = await this.plugin.githubAPI.getRepos();
+      if (this.listEl !== listEl || !listEl.isConnected)
+        return;
+      this.repos = repos;
       this.renderRepoList();
     } catch (err) {
-      this.containerEl.empty();
-      this.containerEl.createEl("p", {
+      if (this.listEl !== listEl || !listEl.isConnected)
+        return;
+      listEl.empty();
+      listEl.createEl("p", {
         text: `Error: ${err.message}`,
         cls: "arcadia-hub-error"
       });
     }
   }
   renderRepoList() {
-    this.containerEl.empty();
+    const listEl = this.listEl;
+    if (!listEl || !listEl.isConnected)
+      return;
+    listEl.empty();
     if (this.repos.length === 0) {
-      this.containerEl.createEl("p", {
+      listEl.createEl("p", {
         text: "No repositories found.",
         cls: "arcadia-hub-empty-state"
       });
@@ -997,7 +999,7 @@ var ReposView = class {
     const activeRepo = this.plugin.getActiveRepo();
     for (const repo of this.repos) {
       const isActive = repo.fullName === activeRepo;
-      const item = this.containerEl.createDiv({
+      const item = listEl.createDiv({
         cls: `arcadia-hub-repo-item ${isActive ? "is-active" : ""}`
       });
       const header = item.createDiv({ cls: "arcadia-hub-repo-header" });
@@ -1062,6 +1064,10 @@ var HubView = class extends import_obsidian5.ItemView {
     super(leaf);
     this.activeTab = "issues";
     this.contentArea = null;
+    this.repoDisplay = null;
+    this.statusDot = null;
+    /** Owns everything the current tab renders (e.g. Markdown children); replaced on every render. */
+    this.tabComponent = null;
     this.issuesView = null;
     this.prView = null;
     this.reposView = null;
@@ -1077,22 +1083,15 @@ var HubView = class extends import_obsidian5.ItemView {
     return "git-branch";
   }
   async onOpen() {
-    const container = this.containerEl.children[1];
+    const container = this.contentEl;
     container.empty();
     container.addClass("arcadia-hub-container");
     const header = container.createDiv({ cls: "arcadia-hub-header" });
     const titleRow = header.createDiv({ cls: "arcadia-hub-title-row" });
     titleRow.createEl("h3", { text: "Arcadia Hub", cls: "arcadia-hub-title" });
-    const statusDot = titleRow.createSpan({
+    this.statusDot = titleRow.createSpan({
       cls: "arcadia-hub-status-dot"
     });
-    if (this.plugin.githubAPI.isConfigured()) {
-      statusDot.addClass("is-connected");
-      statusDot.setAttribute("aria-label", "GitHub connected");
-    } else {
-      statusDot.addClass("is-disconnected");
-      statusDot.setAttribute("aria-label", "GitHub not configured");
-    }
     const refreshBtn = titleRow.createEl("button", {
       cls: "arcadia-hub-refresh-btn clickable-icon",
       attr: { "aria-label": "Refresh" }
@@ -1101,14 +1100,8 @@ var HubView = class extends import_obsidian5.ItemView {
     refreshBtn.addEventListener("click", () => {
       void this.refresh();
     });
-    const repoDisplay = header.createDiv({ cls: "arcadia-hub-active-repo" });
-    const activeRepo = this.plugin.getActiveRepo();
-    if (activeRepo) {
-      repoDisplay.createSpan({
-        text: activeRepo,
-        cls: "arcadia-hub-repo-badge"
-      });
-    }
+    this.repoDisplay = header.createDiv({ cls: "arcadia-hub-active-repo" });
+    this.renderHeaderState();
     const tabBar = container.createDiv({ cls: "arcadia-hub-tab-bar" });
     const tabs = [
       { label: "Issues", value: "issues" },
@@ -1135,27 +1128,58 @@ var HubView = class extends import_obsidian5.ItemView {
     });
     await this.renderActiveTab();
   }
+  /**
+   * Updates the connection dot and the active repo badge, which change when
+   * the token is edited or a repo is set active.
+   */
+  renderHeaderState() {
+    if (this.statusDot) {
+      const connected = this.plugin.githubAPI.isConfigured();
+      this.statusDot.toggleClass("is-connected", connected);
+      this.statusDot.toggleClass("is-disconnected", !connected);
+      this.statusDot.setAttribute(
+        "aria-label",
+        connected ? "GitHub connected" : "GitHub not configured"
+      );
+    }
+    if (!this.repoDisplay)
+      return;
+    this.repoDisplay.empty();
+    const activeRepo = this.plugin.getActiveRepo();
+    if (activeRepo) {
+      this.repoDisplay.createSpan({
+        text: activeRepo,
+        cls: "arcadia-hub-repo-badge"
+      });
+    }
+  }
   async renderActiveTab() {
     if (!this.contentArea)
       return;
     this.contentArea.empty();
+    this.renderHeaderState();
+    if (this.tabComponent)
+      this.removeChild(this.tabComponent);
+    const tabComponent = this.addChild(new import_obsidian5.Component());
+    this.tabComponent = tabComponent;
     switch (this.activeTab) {
       case "issues":
-        this.issuesView = new IssuesView(this.plugin, this.contentArea, this);
+        this.issuesView = new IssuesView(this.plugin, this.contentArea, tabComponent);
         await this.issuesView.render();
         break;
       case "prs":
-        this.prView = new PRView(this.plugin, this.contentArea, this);
+        this.prView = new PRView(this.plugin, this.contentArea, tabComponent);
         await this.prView.render();
         break;
       case "repos":
-        this.reposView = new ReposView(this.plugin, this.contentArea, this);
+        this.reposView = new ReposView(this.plugin, this.contentArea, tabComponent);
         await this.reposView.render();
         break;
     }
   }
-  async refresh() {
-    this.plugin.githubAPI.clearCache();
+  async refresh(clearCache = true) {
+    if (clearCache)
+      this.plugin.githubAPI.clearCache();
     await this.renderActiveTab();
   }
   async onClose() {
@@ -1163,6 +1187,9 @@ var HubView = class extends import_obsidian5.ItemView {
     this.prView = null;
     this.reposView = null;
     this.contentArea = null;
+    this.repoDisplay = null;
+    this.statusDot = null;
+    this.tabComponent = null;
     await Promise.resolve();
   }
 };
@@ -1180,7 +1207,7 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
     this.titleValue = prefillTitle;
     this.bodyValue = prefillBody;
   }
-  async onOpen() {
+  onOpen() {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("arcadia-hub-create-issue-modal");
@@ -1213,39 +1240,7 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
     });
     const labelsContainer = contentEl.createDiv({ cls: "arcadia-hub-labels-section" });
     new import_obsidian6.Setting(labelsContainer).setName("Labels").setHeading();
-    try {
-      this.availableLabels = await this.plugin.githubAPI.getLabels(repo);
-      const labelGrid = labelsContainer.createDiv({ cls: "arcadia-hub-label-grid" });
-      this.availableLabels.forEach((label, index) => {
-        const labelChip = labelGrid.createDiv({
-          cls: "arcadia-hub-label-chip"
-        });
-        const checkboxId = `arcadia-hub-label-${index}`;
-        const checkbox = labelChip.createEl("input", {
-          type: "checkbox",
-          attr: { id: checkboxId }
-        });
-        const labelEl = labelChip.createEl("label", {
-          text: label.name,
-          attr: { for: checkboxId }
-        });
-        labelEl.style.backgroundColor = `#${label.color}`;
-        const brightness = this.getLuminance(label.color);
-        labelEl.style.color = brightness > 128 ? "#000" : "#fff";
-        checkbox.addEventListener("change", () => {
-          if (checkbox.checked) {
-            this.selectedLabels.add(label.name);
-          } else {
-            this.selectedLabels.delete(label.name);
-          }
-        });
-      });
-    } catch (e) {
-      labelsContainer.createEl("p", {
-        text: "Could not load labels.",
-        cls: "arcadia-hub-muted"
-      });
-    }
+    void this.loadLabels(repo, labelsContainer);
     const btnContainer = contentEl.createDiv({ cls: "arcadia-hub-modal-buttons" });
     const createBtn = btnContainer.createEl("button", {
       text: "Create issue",
@@ -1260,6 +1255,47 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
       cls: "arcadia-hub-btn"
     });
     cancelBtn.addEventListener("click", () => this.close());
+  }
+  async loadLabels(repo, labelsContainer) {
+    const loadingEl = labelsContainer.createEl("p", {
+      text: "Loading labels...",
+      cls: "arcadia-hub-muted"
+    });
+    try {
+      this.availableLabels = await this.plugin.githubAPI.getLabels(repo);
+      loadingEl.remove();
+      if (!labelsContainer.isConnected)
+        return;
+      const labelGrid = labelsContainer.createDiv({ cls: "arcadia-hub-label-grid" });
+      this.availableLabels.forEach((label, index) => {
+        const labelChip = labelGrid.createDiv({
+          cls: "arcadia-hub-label-chip"
+        });
+        const checkboxId = `arcadia-hub-label-${index}`;
+        const checkbox = labelChip.createEl("input", {
+          type: "checkbox",
+          attr: { id: checkboxId }
+        });
+        const labelEl = labelChip.createEl("label", {
+          text: label.name,
+          attr: { for: checkboxId }
+        });
+        applyLabelColor(labelEl, label.color);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) {
+            this.selectedLabels.add(label.name);
+          } else {
+            this.selectedLabels.delete(label.name);
+          }
+        });
+      });
+    } catch (e) {
+      loadingEl.remove();
+      labelsContainer.createEl("p", {
+        text: "Could not load labels.",
+        cls: "arcadia-hub-muted"
+      });
+    }
   }
   async createIssue() {
     if (this.isSubmitting)
@@ -1296,12 +1332,6 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
       }
     }
   }
-  getLuminance(hex) {
-    const r = parseInt(hex.substring(0, 2), 16);
-    const g = parseInt(hex.substring(2, 4), 16);
-    const b = parseInt(hex.substring(4, 6), 16);
-    return (r * 299 + g * 587 + b * 114) / 1e3;
-  }
   onClose() {
     const { contentEl } = this;
     contentEl.empty();
@@ -1314,13 +1344,14 @@ var ArcadiaHubPlugin = class extends import_obsidian7.Plugin {
     super(...arguments);
     this.settings = DEFAULT_SETTINGS;
     this.githubAPI = new GitHubAPI("");
+    /** Repo picked in the Repos tab this session; empty means "use the default repo". */
     this.activeRepo = "";
     this.refreshInterval = null;
+    this.configuredRefreshMinutes = -1;
   }
   async onload() {
     await this.loadSettings();
     this.githubAPI = new GitHubAPI(this.settings.githubToken);
-    this.activeRepo = this.settings.defaultRepo;
     this.registerView(HUB_VIEW_TYPE, (leaf) => new HubView(leaf, this));
     this.addSettingTab(new ArcadiaHubSettingTab(this.app, this));
     this.addRibbonIcon("git-branch", "Open Arcadia Hub", () => {
@@ -1369,11 +1400,6 @@ var ArcadiaHubPlugin = class extends import_obsidian7.Plugin {
       void this.refreshLicenseState();
     });
   }
-  onunload() {
-    if (this.refreshInterval !== null) {
-      window.clearInterval(this.refreshInterval);
-    }
-  }
   async loadSettings() {
     const stored = await this.loadData();
     this.settings = Object.assign({}, DEFAULT_SETTINGS, stored);
@@ -1381,26 +1407,25 @@ var ArcadiaHubPlugin = class extends import_obsidian7.Plugin {
   async saveSettings() {
     await this.saveData(this.settings);
     this.githubAPI.setToken(this.settings.githubToken);
-    if (!this.activeRepo || this.activeRepo === "") {
-      this.activeRepo = this.settings.defaultRepo;
+    if (this.settings.autoRefreshMinutes !== this.configuredRefreshMinutes) {
+      this.setupAutoRefresh();
     }
-    this.setupAutoRefresh();
   }
   getActiveRepo() {
     return this.activeRepo || this.settings.defaultRepo;
   }
   setActiveRepo(repo) {
     this.activeRepo = repo;
-    void this.refreshHubView();
+    void this.refreshHubView(false);
   }
   openCreateIssueModal(title = "", body = "") {
     new CreateIssueModal(this.app, this, title, body).open();
   }
-  async refreshHubView() {
+  async refreshHubView(clearCache = true) {
     const leaves = this.app.workspace.getLeavesOfType(HUB_VIEW_TYPE);
     for (const leaf of leaves) {
       if (leaf.view instanceof HubView) {
-        await leaf.view.refresh();
+        await leaf.view.refresh(clearCache);
       }
     }
   }
@@ -1464,7 +1489,8 @@ var ArcadiaHubPlugin = class extends import_obsidian7.Plugin {
       window.clearInterval(this.refreshInterval);
       this.refreshInterval = null;
     }
-    const minutes = this.settings.autoRefreshMinutes;
+    const minutes = Math.min(this.settings.autoRefreshMinutes, MAX_AUTO_REFRESH_MINUTES);
+    this.configuredRefreshMinutes = this.settings.autoRefreshMinutes;
     if (minutes > 0) {
       this.refreshInterval = window.setInterval(
         () => {

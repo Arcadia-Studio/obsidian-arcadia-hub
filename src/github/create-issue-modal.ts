@@ -1,6 +1,7 @@
 import { App, Modal, Notice, Setting } from "obsidian";
 import type ArcadiaHubPlugin from "../main";
 import { GitHubLabel } from "../types";
+import { applyLabelColor } from "../utils";
 
 export class CreateIssueModal extends Modal {
 	private plugin: ArcadiaHubPlugin;
@@ -18,7 +19,7 @@ export class CreateIssueModal extends Modal {
 		this.bodyValue = prefillBody;
 	}
 
-	async onOpen(): Promise<void> {
+	onOpen(): void {
 		const { contentEl } = this;
 		contentEl.empty();
 		contentEl.addClass("arcadia-hub-create-issue-modal");
@@ -62,12 +63,38 @@ export class CreateIssueModal extends Modal {
 			this.bodyValue = textArea.value;
 		});
 
-		// Labels
+		// Labels load in the background so the form is usable right away
 		const labelsContainer = contentEl.createDiv({ cls: "arcadia-hub-labels-section" });
 		new Setting(labelsContainer).setName("Labels").setHeading();
+		void this.loadLabels(repo, labelsContainer);
 
+		// Buttons
+		const btnContainer = contentEl.createDiv({ cls: "arcadia-hub-modal-buttons" });
+
+		const createBtn = btnContainer.createEl("button", {
+			text: "Create issue",
+			cls: "arcadia-hub-btn arcadia-hub-btn-primary",
+		});
+		this.createBtnEl = createBtn;
+		createBtn.addEventListener("click", () => { void this.createIssue(); });
+
+		const cancelBtn = btnContainer.createEl("button", {
+			text: "Cancel",
+			cls: "arcadia-hub-btn",
+		});
+		cancelBtn.addEventListener("click", () => this.close());
+	}
+
+	private async loadLabels(repo: string, labelsContainer: HTMLElement): Promise<void> {
+		const loadingEl = labelsContainer.createEl("p", {
+			text: "Loading labels...",
+			cls: "arcadia-hub-muted",
+		});
 		try {
 			this.availableLabels = await this.plugin.githubAPI.getLabels(repo);
+			loadingEl.remove();
+			// The modal may have been closed while labels were loading
+			if (!labelsContainer.isConnected) return;
 			const labelGrid = labelsContainer.createDiv({ cls: "arcadia-hub-label-grid" });
 
 			this.availableLabels.forEach((label, index) => {
@@ -85,9 +112,7 @@ export class CreateIssueModal extends Modal {
 					text: label.name,
 					attr: { for: checkboxId },
 				});
-				labelEl.style.backgroundColor = `#${label.color}`;
-				const brightness = this.getLuminance(label.color);
-				labelEl.style.color = brightness > 128 ? "#000" : "#fff";
+				applyLabelColor(labelEl, label.color);
 
 				checkbox.addEventListener("change", () => {
 					if (checkbox.checked) {
@@ -98,27 +123,12 @@ export class CreateIssueModal extends Modal {
 				});
 			});
 		} catch {
+			loadingEl.remove();
 			labelsContainer.createEl("p", {
 				text: "Could not load labels.",
 				cls: "arcadia-hub-muted",
 			});
 		}
-
-		// Buttons
-		const btnContainer = contentEl.createDiv({ cls: "arcadia-hub-modal-buttons" });
-
-		const createBtn = btnContainer.createEl("button", {
-			text: "Create issue",
-			cls: "arcadia-hub-btn arcadia-hub-btn-primary",
-		});
-		this.createBtnEl = createBtn;
-		createBtn.addEventListener("click", () => { void this.createIssue(); });
-
-		const cancelBtn = btnContainer.createEl("button", {
-			text: "Cancel",
-			cls: "arcadia-hub-btn",
-		});
-		cancelBtn.addEventListener("click", () => this.close());
 	}
 
 	private async createIssue(): Promise<void> {
@@ -161,13 +171,6 @@ export class CreateIssueModal extends Modal {
 				this.createBtnEl.setText("Create issue");
 			}
 		}
-	}
-
-	private getLuminance(hex: string): number {
-		const r = parseInt(hex.substring(0, 2), 16);
-		const g = parseInt(hex.substring(2, 4), 16);
-		const b = parseInt(hex.substring(4, 6), 16);
-		return (r * 299 + g * 587 + b * 114) / 1000;
 	}
 
 	onClose(): void {

@@ -4,8 +4,8 @@ Arcadia Hub puts your GitHub workflow inside Obsidian. Browse repositories, tria
 
 ![Arcadia Hub](docs/screenshot.png)
 
-![Version](https://img.shields.io/badge/version-1.0.6-blue)
-![Obsidian](https://img.shields.io/badge/Obsidian-1.3.5+-purple)
+![Version](https://img.shields.io/badge/version-1.0.8-blue)
+![Obsidian](https://img.shields.io/badge/Obsidian-1.7.2+-purple)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 > Desktop only.
