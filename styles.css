@@ -214,6 +214,8 @@
 }
 
 .arcadia-hub-label {
+	background-color: var(--arcadia-hub-label-bg, var(--background-modifier-hover));
+	color: var(--arcadia-hub-label-fg, var(--text-normal));
 	padding: 1px 6px;
 	border-radius: 10px;
 	font-size: 10px;
@@ -493,6 +495,8 @@
 }
 
 .arcadia-hub-label-chip label {
+	background-color: var(--arcadia-hub-label-bg, var(--background-modifier-hover));
+	color: var(--arcadia-hub-label-fg, var(--text-normal));
 	padding: 2px 8px;
 	border-radius: 10px;
 	font-size: 11px;

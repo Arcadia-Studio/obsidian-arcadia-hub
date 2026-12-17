@@ -1,6 +1,7 @@
 import { Component } from "obsidian";
 import type ArcadiaHubPlugin from "../main";
 import { GitHubPR } from "../types";
+import { formatRelativeDate } from "../utils";
 
 export class PRView {
 	private plugin: ArcadiaHubPlugin;
@@ -9,6 +10,8 @@ export class PRView {
 	private prs: GitHubPR[] = [];
 	private expandedPR: number | null = null;
 	private showState: "open" | "closed" | "all" = "open";
+	/** Incremented per load so a slow, superseded response is discarded. */
+	private loadToken = 0;
 
 	constructor(plugin: ArcadiaHubPlugin, containerEl: HTMLElement, component: Component) {
 		this.plugin = plugin;
@@ -61,13 +64,18 @@ export class PRView {
 		const repo = this.plugin.getActiveRepo();
 		if (!repo) return;
 
+		const token = ++this.loadToken;
 		listEl.empty();
 		listEl.createDiv({ cls: "arcadia-hub-loading", text: "Loading pull requests..." });
 
 		try {
-			this.prs = await this.plugin.githubAPI.getPullRequests(repo, this.showState);
+			const prs = await this.plugin.githubAPI.getPullRequests(repo, this.showState);
+			// Ignore the result if a newer load started or the tab was switched
+			if (token !== this.loadToken || !listEl.isConnected) return;
+			this.prs = prs;
 			this.renderPRList();
 		} catch (err) {
+			if (token !== this.loadToken || !listEl.isConnected) return;
 			listEl.empty();
 			listEl.createEl("p", {
 				text: `Error: ${(err as Error).message}`,
@@ -147,9 +155,8 @@ export class PRView {
 				});
 			}
 
-			const date = new Date(pr.updatedAt);
 			meta.createSpan({
-				text: this.formatDate(date),
+				text: formatRelativeDate(pr.updatedAt),
 				cls: "arcadia-hub-date",
 			});
 
@@ -179,17 +186,5 @@ export class PRView {
 				});
 			}
 		}
-	}
-
-	private formatDate(date: Date): string {
-		const now = new Date();
-		const diffMs = now.getTime() - date.getTime();
-		const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-
-		if (diffDays === 0) return "today";
-		if (diffDays === 1) return "yesterday";
-		if (diffDays < 30) return `${diffDays}d ago`;
-		if (diffDays < 365) return `${Math.floor(diffDays / 30)}mo ago`;
-		return `${Math.floor(diffDays / 365)}y ago`;
 	}
 }

@@ -1,11 +1,16 @@
 import { MarkdownRenderer, Component } from "obsidian";
 import type ArcadiaHubPlugin from "../main";
 import { GitHubIssue } from "../types";
+import { applyLabelColor, formatRelativeDate } from "../utils";
 
 export class IssuesView {
 	private plugin: ArcadiaHubPlugin;
 	private containerEl: HTMLElement;
 	private component: Component;
+	/** Parent for rendered issue bodies; replaced each time the list is redrawn. */
+	private markdownComponent: Component | null = null;
+	/** Incremented per load so a slow, superseded response is discarded. */
+	private loadToken = 0;
 	private issues: GitHubIssue[] = [];
 	private expandedIssue: number | null = null;
 	private showClosed: boolean;
@@ -87,19 +92,24 @@ export class IssuesView {
 		const repo = this.plugin.getActiveRepo();
 		if (!repo) return;
 
+		const token = ++this.loadToken;
 		listEl.empty();
 		listEl.createDiv({ cls: "arcadia-hub-loading", text: "Loading issues..." });
 
 		try {
 			const state = this.showClosed ? "closed" : "open";
-			this.issues = await this.plugin.githubAPI.getIssues(
+			const issues = await this.plugin.githubAPI.getIssues(
 				repo,
 				state,
 				this.currentPage,
 				this.plugin.settings.issuesPerPage
 			);
+			// Ignore the result if a newer load started or the tab was switched
+			if (token !== this.loadToken || !listEl.isConnected) return;
+			this.issues = issues;
 			this.renderIssueList();
 		} catch (err) {
+			if (token !== this.loadToken || !listEl.isConnected) return;
 			listEl.empty();
 			listEl.createEl("p", {
 				text: `Error: ${(err as Error).message}`,
@@ -121,6 +131,10 @@ export class IssuesView {
 		const listEl = this.containerEl.querySelector(".arcadia-hub-issue-list");
 		if (!listEl) return;
 		listEl.empty();
+
+		if (this.markdownComponent) this.component.removeChild(this.markdownComponent);
+		const markdownComponent = this.component.addChild(new Component());
+		this.markdownComponent = markdownComponent;
 
 		let filtered = this.issues;
 		if (this.labelFilter) {
@@ -177,10 +191,7 @@ export class IssuesView {
 					text: label.name,
 					cls: "arcadia-hub-label",
 				});
-				badge.style.backgroundColor = `#${label.color}`;
-				// Determine text color based on background brightness
-				const brightness = this.getLuminance(label.color);
-				badge.style.color = brightness > 128 ? "#000" : "#fff";
+				applyLabelColor(badge, label.color);
 			}
 
 			if (issue.assignee) {
@@ -195,9 +206,8 @@ export class IssuesView {
 				cls: "arcadia-hub-comments",
 			});
 
-			const date = new Date(issue.updatedAt);
 			meta.createSpan({
-				text: this.formatDate(date),
+				text: formatRelativeDate(issue.updatedAt),
 				cls: "arcadia-hub-date",
 			});
 
@@ -205,13 +215,17 @@ export class IssuesView {
 			if (this.expandedIssue === issue.number) {
 				const body = item.createDiv({ cls: "arcadia-hub-issue-body" });
 				if (issue.body) {
-					void MarkdownRenderer.render(
+					MarkdownRenderer.render(
 						this.plugin.app,
 						issue.body,
 						body,
 						"",
-						this.component
-					);
+						markdownComponent
+					).catch(() => {
+						// Fall back to plain text if the body cannot be rendered
+						body.empty();
+						body.setText(issue.body);
+					});
 				} else {
 					body.createEl("em", { text: "No description provided." });
 				}
@@ -254,24 +268,5 @@ export class IssuesView {
 				});
 			}
 		}
-	}
-
-	private getLuminance(hex: string): number {
-		const r = parseInt(hex.substring(0, 2), 16);
-		const g = parseInt(hex.substring(2, 4), 16);
-		const b = parseInt(hex.substring(4, 6), 16);
-		return (r * 299 + g * 587 + b * 114) / 1000;
-	}
-
-	private formatDate(date: Date): string {
-		const now = new Date();
-		const diffMs = now.getTime() - date.getTime();
-		const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-
-		if (diffDays === 0) return "today";
-		if (diffDays === 1) return "yesterday";
-		if (diffDays < 30) return `${diffDays}d ago`;
-		if (diffDays < 365) return `${Math.floor(diffDays / 30)}mo ago`;
-		return `${Math.floor(diffDays / 365)}y ago`;
 	}
 }

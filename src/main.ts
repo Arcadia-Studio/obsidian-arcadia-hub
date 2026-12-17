@@ -1,5 +1,5 @@
 import { Notice, Plugin, WorkspaceLeaf, MarkdownView } from "obsidian";
-import { ArcadiaHubSettings, DEFAULT_SETTINGS, HubTab } from "./types";
+import { ArcadiaHubSettings, DEFAULT_SETTINGS, HubTab, MAX_AUTO_REFRESH_MINUTES } from "./types";
 import { ArcadiaHubSettingTab } from "./settings";
 import { GitHubAPI } from "./github/github-api";
 import { HubView, HUB_VIEW_TYPE } from "./hub-view";
@@ -9,15 +9,16 @@ import { validateLicense, isCacheValid, isWithinOfflineGrace } from "./license";
 export default class ArcadiaHubPlugin extends Plugin {
 	settings: ArcadiaHubSettings = DEFAULT_SETTINGS;
 	githubAPI: GitHubAPI = new GitHubAPI("");
+	/** Repo picked in the Repos tab this session; empty means "use the default repo". */
 	private activeRepo = "";
 	private refreshInterval: number | null = null;
+	private configuredRefreshMinutes = -1;
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
 
 		// Initialize GitHub API
 		this.githubAPI = new GitHubAPI(this.settings.githubToken);
-		this.activeRepo = this.settings.defaultRepo;
 
 		// Register the hub sidebar view
 		this.registerView(HUB_VIEW_TYPE, (leaf) => new HubView(leaf, this));
@@ -75,12 +76,6 @@ export default class ArcadiaHubPlugin extends Plugin {
 		});
 	}
 
-	onunload(): void {
-		if (this.refreshInterval !== null) {
-			window.clearInterval(this.refreshInterval);
-		}
-	}
-
 	async loadSettings(): Promise<void> {
 		const stored = (await this.loadData()) as Partial<ArcadiaHubSettings> | null;
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, stored);
@@ -92,13 +87,10 @@ export default class ArcadiaHubPlugin extends Plugin {
 		// Update GitHub API token if changed
 		this.githubAPI.setToken(this.settings.githubToken);
 
-		// Update active repo if default changed and no override
-		if (!this.activeRepo || this.activeRepo === "") {
-			this.activeRepo = this.settings.defaultRepo;
+		// Reconfigure auto-refresh only when the interval actually changed
+		if (this.settings.autoRefreshMinutes !== this.configuredRefreshMinutes) {
+			this.setupAutoRefresh();
 		}
-
-		// Reconfigure auto-refresh
-		this.setupAutoRefresh();
 	}
 
 	getActiveRepo(): string {
@@ -107,18 +99,19 @@ export default class ArcadiaHubPlugin extends Plugin {
 
 	setActiveRepo(repo: string): void {
 		this.activeRepo = repo;
-		void this.refreshHubView();
+		// Cached data is still valid; only the repo changed
+		void this.refreshHubView(false);
 	}
 
 	openCreateIssueModal(title = "", body = ""): void {
 		new CreateIssueModal(this.app, this, title, body).open();
 	}
 
-	async refreshHubView(): Promise<void> {
+	async refreshHubView(clearCache = true): Promise<void> {
 		const leaves = this.app.workspace.getLeavesOfType(HUB_VIEW_TYPE);
 		for (const leaf of leaves) {
 			if (leaf.view instanceof HubView) {
-				await leaf.view.refresh();
+				await leaf.view.refresh(clearCache);
 			}
 		}
 	}
@@ -191,7 +184,10 @@ export default class ArcadiaHubPlugin extends Plugin {
 			this.refreshInterval = null;
 		}
 
-		const minutes = this.settings.autoRefreshMinutes;
+		// Clamp to a day: setInterval treats delays above ~24.8 days as 0,
+		// which would refresh (and call GitHub) continuously.
+		const minutes = Math.min(this.settings.autoRefreshMinutes, MAX_AUTO_REFRESH_MINUTES);
+		this.configuredRefreshMinutes = this.settings.autoRefreshMinutes;
 		if (minutes > 0) {
 			this.refreshInterval = window.setInterval(
 				() => { void this.refreshHubView(); },

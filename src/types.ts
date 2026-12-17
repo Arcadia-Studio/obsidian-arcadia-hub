@@ -11,6 +11,9 @@ export interface ArcadiaHubSettings {
 	isPro: boolean;
 }
 
+/** Longest auto-refresh interval accepted (one day). */
+export const MAX_AUTO_REFRESH_MINUTES = 24 * 60;
+
 export const DEFAULT_SETTINGS: ArcadiaHubSettings = {
 	githubToken: "",
 	defaultRepo: "",

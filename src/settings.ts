@@ -1,6 +1,7 @@
 import { App, PluginSettingTab, Setting } from "obsidian";
 import type ArcadiaHubPlugin from "./main";
 import { validateLicense } from "./license";
+import { MAX_AUTO_REFRESH_MINUTES } from "./types";
 
 export class ArcadiaHubSettingTab extends PluginSettingTab {
 	plugin: ArcadiaHubPlugin;
@@ -75,14 +76,14 @@ export class ArcadiaHubSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Auto-refresh interval")
-			.setDesc("Minutes between automatic refreshes. Set to 0 for manual refresh only.")
+			.setDesc("Minutes between automatic refreshes. Set to 0 for manual refresh only. Maximum 1440 (one day).")
 			.addText((text) =>
 				text
 					.setPlaceholder("0")
 					.setValue(String(this.plugin.settings.autoRefreshMinutes))
 					.onChange((value) => {
 						const num = parseInt(value, 10);
-						if (!isNaN(num) && num >= 0) {
+						if (!isNaN(num) && num >= 0 && num <= MAX_AUTO_REFRESH_MINUTES) {
 							this.plugin.settings.autoRefreshMinutes = num;
 							void this.plugin.saveSettings();
 						}
