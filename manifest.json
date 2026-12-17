@@ -1,9 +1,9 @@
 {
 	"id": "arcadia-hub",
 	"name": "Arcadia Hub",
-	"version": "1.0.8",
+	"version": "1.1.0",
 	"minAppVersion": "1.7.2",
-	"description": "GitHub integration: browse issues, pull requests, and repos from your notes. Create issues directly from note content.",
+	"description": "GitHub integration: browse issues, pull requests, and repos, and create issues from notes. Premium adds an Actions view, a multi-repo overview, and issue-to-note sync.",
 	"author": "Peter J. Carter",
 	"authorUrl": "https://theologyinfocus.org",
 	"isDesktopOnly": true

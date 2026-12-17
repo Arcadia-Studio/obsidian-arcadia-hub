@@ -4,6 +4,9 @@ import {
 	GitHubIssue,
 	GitHubPR,
 	GitHubLabel,
+	GitHubComment,
+	GitHubWorkflowRun,
+	RepoSummary,
 	CacheEntry,
 } from "../types";
 
@@ -12,6 +15,8 @@ const CACHE_TTL_MS = 60_000; // 60 seconds
 const RATE_LIMIT_NOTICE_COOLDOWN_MS = 5 * 60_000; // notify at most every 5 minutes
 const PAGE_SIZE = 100; // GitHub's maximum per_page
 const MAX_LIST_PAGES = 10;
+/** Comments imported per issue note (10 pages of 100). */
+const MAX_COMMENT_PAGES = 10;
 
 interface RawRepo {
 	full_name: string;
@@ -36,11 +41,44 @@ interface RawIssue {
 	state: string;
 	labels: Array<RawLabel | string>;
 	assignee?: { login: string } | null;
+	assignees?: Array<{ login: string }> | null;
+	user?: { login: string } | null;
 	created_at: string;
 	updated_at: string;
 	comments: number;
 	html_url: string;
 	pull_request?: unknown;
+}
+
+interface RawComment {
+	id: number;
+	user: { login: string } | null;
+	body: string | null;
+	created_at: string;
+	updated_at: string;
+	html_url: string;
+}
+
+interface RawWorkflowRun {
+	id: number;
+	name: string | null;
+	display_title?: string | null;
+	run_number: number;
+	status: string | null;
+	conclusion: string | null;
+	head_branch: string | null;
+	event: string;
+	actor?: { login: string } | null;
+	triggering_actor?: { login: string } | null;
+	created_at: string;
+	updated_at: string;
+	html_url: string;
+	head_commit?: { message?: string } | null;
+}
+
+interface RawRepoDetails extends RawRepo {
+	pushed_at: string | null;
+	updated_at: string;
 }
 
 interface RawPR {
@@ -82,11 +120,58 @@ function mapIssue(i: RawIssue): GitHubIssue {
 			typeof l === "string" ? { name: l, color: "" } : { name: l.name, color: l.color }
 		),
 		assignee: i.assignee?.login,
+		assignees: (i.assignees ?? []).map((a) => a.login),
+		// user is null for deleted ("ghost") accounts
+		author: i.user?.login ?? "ghost",
+		isPullRequest: i.pull_request !== undefined && i.pull_request !== null,
 		createdAt: i.created_at,
 		updatedAt: i.updated_at,
 		commentsCount: i.comments,
 		url: i.html_url,
 	};
+}
+
+function mapComment(c: RawComment): GitHubComment {
+	return {
+		id: c.id,
+		author: c.user?.login ?? "ghost",
+		body: c.body || "",
+		createdAt: c.created_at,
+		updatedAt: c.updated_at,
+		url: c.html_url,
+	};
+}
+
+function mapWorkflowRun(r: RawWorkflowRun): GitHubWorkflowRun {
+	const firstCommitLine = (r.head_commit?.message ?? "").split("\n")[0];
+	return {
+		id: r.id,
+		workflowName: r.name || "Workflow",
+		title: r.display_title || firstCommitLine || "",
+		runNumber: r.run_number,
+		status: r.status || "unknown",
+		conclusion: r.conclusion,
+		branch: r.head_branch || "",
+		event: r.event,
+		actor: r.triggering_actor?.login ?? r.actor?.login ?? "ghost",
+		createdAt: r.created_at,
+		updatedAt: r.updated_at,
+		url: r.html_url,
+	};
+}
+
+/**
+ * Reads the page number of rel="last" from a GitHub Link header, which with
+ * per_page=1 equals the total number of items.
+ */
+function lastPageFromLink(link: string | undefined): number | null {
+	if (!link) return null;
+	for (const part of link.split(",")) {
+		if (!/rel="last"/.test(part)) continue;
+		const match = /[?&]page=(\d+)/.exec(part);
+		if (match) return parseInt(match[1], 10);
+	}
+	return null;
 }
 
 function mapPR(p: RawPR): GitHubPR {
@@ -163,6 +248,15 @@ export class GitHubAPI {
 		method = "GET",
 		body?: unknown
 	): Promise<T> {
+		return (await this.requestWithResponse<T>(path, method, body)).data;
+	}
+
+	/** Like request(), but also returns the raw response so callers can read headers. */
+	private async requestWithResponse<T>(
+		path: string,
+		method = "GET",
+		body?: unknown
+	): Promise<{ data: T; response: RequestUrlResponse }> {
 		if (!this.token) {
 			throw new Error(
 				"GitHub token not configured. Add a personal access token in the plugin settings."
@@ -243,7 +337,7 @@ export class GitHubAPI {
 			);
 		}
 
-		return response.json as T;
+		return { data: response.json as T, response };
 	}
 
 	private getHeader(response: RequestUrlResponse, name: string): string | undefined {
@@ -431,6 +525,91 @@ export class GitHubAPI {
 
 		this.setCache(cacheKey, pr);
 		return pr;
+	}
+
+	/**
+	 * Full issue details for issue-to-note sync. Bypasses the cache so a
+	 * refresh always reflects GitHub's current state.
+	 */
+	async getIssueFresh(repo: string, issueNumber: number): Promise<GitHubIssue> {
+		const issue = mapIssue(
+			await this.request<RawIssue>(`${this.repoPath(repo)}/issues/${issueNumber}`)
+		);
+		this.setCache(`issue:${repo}:${issueNumber}`, issue);
+		return issue;
+	}
+
+	/** All comments on an issue or pull request, oldest first (capped at 1,000). */
+	async getIssueComments(repo: string, issueNumber: number): Promise<GitHubComment[]> {
+		const path = `${this.repoPath(repo)}/issues/${issueNumber}/comments`;
+		const all: RawComment[] = [];
+		for (let page = 1; page <= MAX_COMMENT_PAGES; page++) {
+			const batch = await this.request<RawComment[]>(
+				`${path}?per_page=${PAGE_SIZE}&page=${page}`
+			);
+			all.push(...batch);
+			if (batch.length < PAGE_SIZE) break;
+		}
+		return all.map(mapComment);
+	}
+
+	/** Most recent GitHub Actions workflow runs for a repository. */
+	async getWorkflowRuns(repo: string, perPage = 30): Promise<GitHubWorkflowRun[]> {
+		const cacheKey = `runs:${repo}:${perPage}`;
+		const cached = this.getCached<GitHubWorkflowRun[]>(cacheKey);
+		if (cached) return cached;
+
+		const data = await this.request<{ workflow_runs?: RawWorkflowRun[] }>(
+			`${this.repoPath(repo)}/actions/runs?per_page=${perPage}`
+		);
+		const runs = (data.workflow_runs ?? []).map(mapWorkflowRun);
+
+		this.setCache(cacheKey, runs);
+		return runs;
+	}
+
+	/**
+	 * Open issue and pull request counts plus latest activity for one
+	 * repository. Uses three core-API requests: the repository, a one-item
+	 * page of open pull requests (the Link header gives the total), and the
+	 * most recently updated issue or pull request.
+	 */
+	async getRepoSummary(repo: string): Promise<RepoSummary> {
+		const cacheKey = `summary:${repo}`;
+		const cached = this.getCached<RepoSummary>(cacheKey);
+		if (cached) return cached;
+
+		const base = this.repoPath(repo);
+		const [details, prPage, latestPage] = await Promise.all([
+			this.request<RawRepoDetails>(base),
+			this.requestWithResponse<RawPR[]>(`${base}/pulls?state=open&per_page=1`),
+			this.request<RawIssue[]>(`${base}/issues?state=all&sort=updated&direction=desc&per_page=1`),
+		]);
+
+		const openPRs =
+			lastPageFromLink(this.getHeader(prPage.response, "link")) ?? prPage.data.length;
+		const latestRaw = latestPage[0];
+
+		const summary: RepoSummary = {
+			fullName: details.full_name,
+			url: details.html_url,
+			// GitHub's open_issues_count includes open pull requests
+			openIssues: Math.max(0, details.open_issues_count - openPRs),
+			openPRs,
+			pushedAt: details.pushed_at ?? details.updated_at,
+			latest: latestRaw
+				? {
+					number: latestRaw.number,
+					title: latestRaw.title,
+					isPullRequest: latestRaw.pull_request !== undefined && latestRaw.pull_request !== null,
+					updatedAt: latestRaw.updated_at,
+					url: latestRaw.html_url,
+				}
+				: null,
+		};
+
+		this.setCache(cacheKey, summary);
+		return summary;
 	}
 
 	getRateLimitRemaining(): number {

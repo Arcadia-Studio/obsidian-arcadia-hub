@@ -1,7 +1,9 @@
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type ArcadiaHubPlugin from "./main";
-import { validateLicense } from "./license";
-import { MAX_AUTO_REFRESH_MINUTES } from "./types";
+import { graceExpiryDate } from "./license";
+import { MAX_AUTO_REFRESH_MINUTES, MAX_OVERVIEW_REPOS } from "./types";
+import { STORE_URL } from "./premium";
+import { normalizeRepoInput } from "./github/overview-view";
 
 export class ArcadiaHubSettingTab extends PluginSettingTab {
 	plugin: ArcadiaHubPlugin;
@@ -90,30 +92,70 @@ export class ArcadiaHubSettingTab extends PluginSettingTab {
 					})
 			);
 
-		// --- License Section ---
-		new Setting(containerEl).setName('License').setHeading();
+		// --- Premium Section ---
+		new Setting(containerEl).setName("Premium features").setHeading();
 
-		const licenseStatus = this.plugin.settings.licenseStatus;
-		const isPro = this.plugin.settings.isPro && licenseStatus?.valid;
-		const statusDesc = isPro
-			? `active${licenseStatus?.customerEmail ? ` (${licenseStatus.customerEmail})` : ""}${licenseStatus?.expiresAt ? ` - expires ${licenseStatus.expiresAt}` : ""}`
-			: "No active license. Enter your license key and click validate.";
-
-		const licenseStatusEl = containerEl.createEl("p", {
-			text: `License status: ${statusDesc}`,
-			cls: isPro ? "mod-success" : "mod-warning",
+		containerEl.createEl("p", {
+			text: "Premium adds the Actions view, the multi-repo overview, and issue-to-note sync. These settings take effect once a license is active.",
+			cls: "setting-item-description",
 		});
 
 		new Setting(containerEl)
+			.setName("Overview repositories")
+			.setDesc(`Repositories shown in the multi-repo overview, one owner/repo per line (up to ${MAX_OVERVIEW_REPOS}). You can also add and remove them from the Overview tab.`)
+			.addTextArea((text) => {
+				text
+					.setPlaceholder("Owner/repo")
+					.setValue(this.plugin.settings.overviewRepos.join("\n"))
+					.onChange((value) => {
+						const seen = new Set<string>();
+						const repos: string[] = [];
+						for (const line of value.split(/\r?\n/)) {
+							const repo = normalizeRepoInput(line);
+							if (!repo || seen.has(repo.toLowerCase())) continue;
+							seen.add(repo.toLowerCase());
+							repos.push(repo);
+						}
+						this.plugin.settings.overviewRepos = repos.slice(0, MAX_OVERVIEW_REPOS);
+						void this.plugin.saveSettings();
+					});
+				text.inputEl.rows = 5;
+			});
+
+		new Setting(containerEl)
+			.setName("Issue notes folder")
+			.setDesc("Folder for notes created by \"Import GitHub issue as note\". Leave empty for the vault root.")
+			.addText((text) =>
+				text
+					.setPlaceholder("GitHub issues")
+					.setValue(this.plugin.settings.issueNotesFolder)
+					.onChange((value) => {
+						this.plugin.settings.issueNotesFolder = value.trim();
+						void this.plugin.saveSettings();
+					})
+			);
+
+		// --- License Section ---
+		new Setting(containerEl).setName("License").setHeading();
+
+		const licenseStatusEl = containerEl.createEl("p");
+		this.renderLicenseStatus(licenseStatusEl);
+
+		new Setting(containerEl)
 			.setName("License key")
-			.setDesc("Enter your premium license key.")
+			.setDesc("Enter your Arcadia Hub Premium license key. Only the key is sent to Lemon Squeezy to check it.")
 			.addText((text) =>
 				text
 					.setPlaceholder("Xxxx-xxxx-xxxx-xxxx")
 					.setValue(this.plugin.settings.licenseKey)
 					.onChange((value) => {
-						this.plugin.settings.licenseKey = value.trim();
+						const key = value.trim();
+						if (key === this.plugin.settings.licenseKey) return;
+						this.plugin.settings.licenseKey = key;
+						// A status belongs to the key it was checked for
+						this.plugin.settings.licenseStatus = null;
 						void this.plugin.saveSettings();
+						this.renderLicenseStatus(licenseStatusEl);
 					})
 			)
 			.addButton((btn) =>
@@ -121,63 +163,53 @@ export class ArcadiaHubSettingTab extends PluginSettingTab {
 					.setButtonText("Validate")
 					.setCta()
 					.onClick(() => {
-						const key = this.plugin.settings.licenseKey.trim();
-						if (!key) {
+						if (!this.plugin.settings.licenseKey.trim()) {
 							licenseStatusEl.setText("License status: enter a license key first.");
 							return;
 						}
 						btn.setButtonText("Checking...").setDisabled(true);
-						void validateLicense(key).then((result) => {
+						void this.plugin.refreshLicense().then((status) => {
 							btn.setButtonText("Validate").setDisabled(false);
-							if (result.offline) {
-								// Do not touch the stored status: a previously validated
-								// license keeps working during the offline grace period
-								licenseStatusEl.setText(
-									"License status: could not reach the license server. Check your connection and try again. A previously validated license keeps working for up to 14 days offline."
-								);
-								return;
-							}
-							const status = result.status;
-							if (!status) return;
-							this.plugin.settings.licenseStatus = status;
-							this.plugin.settings.isPro = status.valid;
-							void this.plugin.saveSettings();
-							if (status.valid) {
-								licenseStatusEl.setText(`License status: active${status.customerEmail ? ` (${status.customerEmail})` : ""}`);
-								licenseStatusEl.className = "mod-success";
-							} else {
-								licenseStatusEl.setText("License status: invalid or expired. Check your key and try again.");
-								licenseStatusEl.className = "mod-warning";
-							}
+							this.renderLicenseStatus(licenseStatusEl);
+							if (status?.valid) new Notice("Arcadia Hub Premium activated.");
+							void this.plugin.refreshHubView(false);
 						});
 					})
 			);
 
 		new Setting(containerEl)
+			.setName("Subscription")
+			.setDesc("Premium is a subscription. Buy or manage it at the Arcadia Studio store.")
 			.addButton((btn) =>
 				btn
-					.setButtonText("Get premium")
+					.setButtonText("Open store")
 					.onClick(() => {
-						window.open("https://arcadia-studio.lemonsqueezy.com", "_blank");
+						window.open(STORE_URL, "_blank");
 					})
 			);
+	}
 
-		// --- Future Modules ---
-		new Setting(containerEl).setName('Additional modules').setHeading();
-
-		new Setting(containerEl)
-			.setName("Claude Code bridge")
-			.setDesc("Coming soon: server integration, session history, config editor.")
-			.setDisabled(true);
-
-		new Setting(containerEl)
-			.setName("Audio notebook sync")
-			.setDesc("Coming soon: push notes to generate audio overviews and pull them back into your vault.")
-			.setDisabled(true);
-
-		new Setting(containerEl)
-			.setName("AI router")
-			.setDesc("Coming soon: route content to AI providers from context menu.")
-			.setDisabled(true);
+	private renderLicenseStatus(el: HTMLElement): void {
+		const status = this.plugin.settings.licenseStatus;
+		const active = this.plugin.isPremium();
+		let desc: string;
+		if (!this.plugin.settings.licenseKey.trim()) {
+			desc = "no license key. The free GitHub module works without one.";
+		} else if (!status) {
+			desc = "not checked yet. Click validate.";
+		} else if (status.valid) {
+			desc = `active${status.customerEmail ? ` (${status.customerEmail})` : ""}${status.expiresAt ? `, renews or expires ${new Date(status.expiresAt).toLocaleDateString()}` : ""}`;
+		} else if (status.offline && active) {
+			const expiry = graceExpiryDate(status);
+			desc = `active offline: the license server could not be reached. Premium keeps working until ${expiry ? expiry.toLocaleDateString() : "the license is revalidated"}.`;
+		} else if (status.offline) {
+			desc = status.lastValidated
+				? "the license server has been unreachable for over 14 days. Premium is paused until the license can be revalidated."
+				: "could not reach the license server. Check your connection and try again.";
+		} else {
+			desc = `invalid. ${status.message ?? "The key is invalid or expired."}`;
+		}
+		el.setText(`License status: ${desc}`);
+		el.className = active ? "mod-success" : "mod-warning";
 	}
 }

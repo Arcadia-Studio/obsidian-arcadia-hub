@@ -28,9 +28,10 @@ __export(main_exports, {
   default: () => ArcadiaHubPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian7 = require("obsidian");
+var import_obsidian10 = require("obsidian");
 
 // src/types.ts
+var MAX_OVERVIEW_REPOS = 20;
 var MAX_AUTO_REFRESH_MINUTES = 24 * 60;
 var DEFAULT_SETTINGS = {
   githubToken: "",
@@ -40,67 +41,349 @@ var DEFAULT_SETTINGS = {
   autoRefreshMinutes: 0,
   licenseKey: "",
   licenseStatus: null,
-  isPro: false
+  overviewRepos: [],
+  issueNotesFolder: "GitHub issues"
 };
 
 // src/settings.ts
-var import_obsidian2 = require("obsidian");
+var import_obsidian3 = require("obsidian");
 
 // src/license.ts
 var import_obsidian = require("obsidian");
+var HUB_PRODUCT_ID = 941740;
+var LICENSE_VALIDATE_URL = "https://api.lemonsqueezy.com/v1/licenses/validate";
 var LICENSE_CACHE_DURATION = 24 * 60 * 60 * 1e3;
 var OFFLINE_GRACE_PERIOD = 14 * 24 * 60 * 60 * 1e3;
-async function validateLicense(licenseKey, instanceName = "obsidian") {
-  var _a, _b, _c, _d;
-  let data = null;
+var LICENSE_RECHECK_INTERVAL = 60 * 60 * 1e3;
+var WRONG_PRODUCT_MESSAGE = "This key is for a different product.";
+function offlineStatus(message) {
+  return { valid: false, offline: true, message, lastChecked: Date.now() };
+}
+function isHubProduct(productId) {
+  if (productId === void 0 || productId === null || productId === "")
+    return true;
+  return Number(productId) === HUB_PRODUCT_ID;
+}
+async function validateLicense(licenseKey) {
+  var _a, _b, _c, _d, _e, _f;
+  let response;
   try {
-    const response = await (0, import_obsidian.requestUrl)({
-      url: "https://api.lemonsqueezy.com/v1/licenses/validate",
+    response = await (0, import_obsidian.requestUrl)({
+      url: LICENSE_VALIDATE_URL,
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Accept": "application/json"
       },
-      body: JSON.stringify({ license_key: licenseKey, instance_name: instanceName }),
+      body: JSON.stringify({ license_key: licenseKey }),
       throw: false
     });
-    if (response.status === 429 || response.status >= 500) {
-      return { status: null, offline: true };
-    }
-    try {
-      data = response.json;
-    } catch (e) {
-      data = null;
-    }
   } catch (e) {
-    return { status: null, offline: true };
+    return offlineStatus("Could not reach the license server.");
   }
-  if (!data || typeof data.valid !== "boolean") {
-    return { status: null, offline: true };
+  let data = null;
+  try {
+    data = (_a = response.json) != null ? _a : null;
+  } catch (e) {
+  }
+  if (response.status >= 500 || response.status === 429 || !data || typeof data.valid !== "boolean") {
+    return offlineStatus(
+      `License server returned an unexpected response (HTTP ${response.status}). Will retry later.`
+    );
   }
   if (data.valid) {
+    if (!isHubProduct((_b = data.meta) == null ? void 0 : _b.product_id)) {
+      return { valid: false, message: WRONG_PRODUCT_MESSAGE, lastChecked: Date.now() };
+    }
+    const now = Date.now();
     return {
-      status: {
-        valid: true,
-        instanceId: (_a = data.instance) == null ? void 0 : _a.id,
-        customerEmail: (_b = data.meta) == null ? void 0 : _b.customer_email,
-        expiresAt: (_d = (_c = data.license_key) == null ? void 0 : _c.expires_at) != null ? _d : void 0,
-        lastChecked: Date.now()
-      },
-      offline: false
+      valid: true,
+      instanceId: (_c = data.instance) == null ? void 0 : _c.id,
+      customerEmail: (_d = data.meta) == null ? void 0 : _d.customer_email,
+      expiresAt: (_f = (_e = data.license_key) == null ? void 0 : _e.expires_at) != null ? _f : void 0,
+      lastChecked: now,
+      lastValidated: now
     };
   }
-  return { status: { valid: false, lastChecked: Date.now() }, offline: false };
+  const detail = typeof data.error === "string" && data.error ? data.error : "License key is invalid or expired.";
+  return { valid: false, message: detail, lastChecked: Date.now() };
 }
 function isCacheValid(status) {
+  if (status.offline)
+    return false;
   return Date.now() - status.lastChecked < LICENSE_CACHE_DURATION;
 }
-function isWithinOfflineGrace(status) {
-  return status.valid && Date.now() - status.lastChecked < OFFLINE_GRACE_PERIOD;
+function isPremiumActive(settings) {
+  var _a;
+  if (!settings.licenseKey.trim())
+    return false;
+  const status = settings.licenseStatus;
+  if (!status)
+    return false;
+  const lastValidated = (_a = status.lastValidated) != null ? _a : status.valid ? status.lastChecked : 0;
+  if (status.valid) {
+    return Date.now() - lastValidated < LICENSE_CACHE_DURATION + OFFLINE_GRACE_PERIOD;
+  }
+  if (status.offline) {
+    return lastValidated > 0 && Date.now() - lastValidated < OFFLINE_GRACE_PERIOD;
+  }
+  return false;
+}
+function graceExpiryDate(status) {
+  if (!(status == null ? void 0 : status.offline) || !status.lastValidated)
+    return null;
+  return new Date(status.lastValidated + OFFLINE_GRACE_PERIOD);
 }
 
+// src/premium.ts
+var PREMIUM_FEATURES = {
+  actions: "Actions view",
+  overview: "Multi-repo overview",
+  issueNotes: "Issue-to-note sync"
+};
+var STORE_URL = "https://arcadia-studio.lemonsqueezy.com";
+
+// src/github/overview-view.ts
+var import_obsidian2 = require("obsidian");
+
+// src/utils.ts
+var HEX_COLOR = /^[0-9a-f]{6}$/i;
+function applyLabelColor(el, color) {
+  if (!HEX_COLOR.test(color))
+    return;
+  const r = parseInt(color.substring(0, 2), 16);
+  const g = parseInt(color.substring(2, 4), 16);
+  const b = parseInt(color.substring(4, 6), 16);
+  const brightness = (r * 299 + g * 587 + b * 114) / 1e3;
+  el.setCssProps({
+    "--arcadia-hub-label-bg": `#${color}`,
+    "--arcadia-hub-label-fg": brightness > 128 ? "#000" : "#fff"
+  });
+}
+function formatRelativeDate(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime()))
+    return "";
+  const diffDays = Math.floor((Date.now() - date.getTime()) / (1e3 * 60 * 60 * 24));
+  if (diffDays <= 0)
+    return "today";
+  if (diffDays === 1)
+    return "yesterday";
+  if (diffDays < 30)
+    return `${diffDays}d ago`;
+  if (diffDays < 365)
+    return `${Math.floor(diffDays / 30)}mo ago`;
+  return `${Math.floor(diffDays / 365)}y ago`;
+}
+
+// src/github/overview-view.ts
+var REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+var CONCURRENCY = 4;
+function normalizeRepoInput(input) {
+  let value = input.trim().replace(/\.git$/, "").replace(/\/+$/, "");
+  const url = /^https?:\/\/github\.com\/([^/]+\/[^/]+)/.exec(value);
+  if (url)
+    value = url[1];
+  return REPO_PATTERN.test(value) ? value : null;
+}
+async function mapWithLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+var OverviewView = class {
+  constructor(plugin, containerEl, component, onOpenRepo) {
+    this.loadToken = 0;
+    this.listEl = null;
+    this.totalsEl = null;
+    this.plugin = plugin;
+    this.containerEl = containerEl;
+    this.component = component;
+    this.onOpenRepo = onOpenRepo;
+  }
+  async render() {
+    this.containerEl.empty();
+    if (!this.plugin.githubAPI.isConfigured()) {
+      this.containerEl.createEl("p", {
+        text: "GitHub token not configured. Set it in settings.",
+        cls: "arcadia-hub-empty-state"
+      });
+      return;
+    }
+    const addBar = this.containerEl.createDiv({ cls: "arcadia-hub-filter-bar" });
+    const input = addBar.createEl("input", {
+      type: "text",
+      placeholder: "Add owner/repo...",
+      cls: "arcadia-hub-label-filter"
+    });
+    const addBtn = addBar.createEl("button", { text: "Add", cls: "arcadia-hub-btn" });
+    const add = (value) => {
+      if (this.addRepo(value)) {
+        input.value = "";
+        void this.render();
+      }
+    };
+    addBtn.addEventListener("click", () => add(input.value));
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        add(input.value);
+      }
+    });
+    const active = this.plugin.getActiveRepo();
+    if (active && !this.hasRepo(active)) {
+      const addActive = addBar.createEl("button", {
+        text: "Add active repo",
+        cls: "arcadia-hub-btn"
+      });
+      addActive.addEventListener("click", () => add(active));
+    }
+    const repos = this.plugin.settings.overviewRepos.slice(0, MAX_OVERVIEW_REPOS);
+    if (repos.length === 0) {
+      this.containerEl.createEl("p", {
+        text: "Add the repositories you want to watch. Each shows its open issues, open pull requests, and latest activity.",
+        cls: "arcadia-hub-empty-state"
+      });
+      return;
+    }
+    this.totalsEl = this.containerEl.createDiv({ cls: "arcadia-hub-muted arcadia-hub-summary" });
+    const listEl = this.containerEl.createDiv({ cls: "arcadia-hub-overview-list" });
+    this.listEl = listEl;
+    listEl.createDiv({
+      cls: "arcadia-hub-loading",
+      text: `Loading ${repos.length} repositor${repos.length === 1 ? "y" : "ies"}...`
+    });
+    const token = ++this.loadToken;
+    const results = await mapWithLimit(repos, CONCURRENCY, async (repo) => {
+      try {
+        return { repo, summary: await this.plugin.githubAPI.getRepoSummary(repo) };
+      } catch (err) {
+        return { repo, error: err.message };
+      }
+    });
+    if (token !== this.loadToken || !listEl.isConnected)
+      return;
+    this.renderRows(results);
+  }
+  hasRepo(repo) {
+    const lower = repo.toLowerCase();
+    return this.plugin.settings.overviewRepos.some((r) => r.toLowerCase() === lower);
+  }
+  addRepo(value) {
+    const repo = normalizeRepoInput(value);
+    if (!repo) {
+      new import_obsidian2.Notice("Enter a repository as owner/repo.");
+      return false;
+    }
+    if (this.hasRepo(repo)) {
+      new import_obsidian2.Notice(`${repo} is already in the overview.`);
+      return false;
+    }
+    if (this.plugin.settings.overviewRepos.length >= MAX_OVERVIEW_REPOS) {
+      new import_obsidian2.Notice(`The overview holds up to ${MAX_OVERVIEW_REPOS} repositories.`);
+      return false;
+    }
+    this.plugin.settings.overviewRepos = [...this.plugin.settings.overviewRepos, repo];
+    void this.plugin.saveSettings();
+    return true;
+  }
+  removeRepo(repo) {
+    const lower = repo.toLowerCase();
+    this.plugin.settings.overviewRepos = this.plugin.settings.overviewRepos.filter(
+      (r) => r.toLowerCase() !== lower
+    );
+    void this.plugin.saveSettings();
+    void this.render();
+  }
+  renderRows(results) {
+    var _a, _b, _c, _d, _e, _f, _g, _h;
+    const listEl = this.listEl;
+    if (!listEl)
+      return;
+    listEl.empty();
+    const activityTime = (r) => {
+      var _a2, _b2;
+      if (!r.summary)
+        return -1;
+      const times = [r.summary.pushedAt, (_b2 = (_a2 = r.summary.latest) == null ? void 0 : _a2.updatedAt) != null ? _b2 : ""].map((t) => new Date(t).getTime()).filter((t) => !Number.isNaN(t));
+      return times.length ? Math.max(...times) : 0;
+    };
+    const sorted = [...results].sort((a, b) => activityTime(b) - activityTime(a));
+    let issues = 0;
+    let prs = 0;
+    for (const r of results) {
+      issues += (_b = (_a = r.summary) == null ? void 0 : _a.openIssues) != null ? _b : 0;
+      prs += (_d = (_c = r.summary) == null ? void 0 : _c.openPRs) != null ? _d : 0;
+    }
+    (_e = this.totalsEl) == null ? void 0 : _e.setText(
+      `${results.length} repositor${results.length === 1 ? "y" : "ies"} \xB7 ${issues} open issues \xB7 ${prs} open pull requests`
+    );
+    const activeRepo = this.plugin.getActiveRepo().toLowerCase();
+    for (const row of sorted) {
+      const item = listEl.createDiv({
+        cls: `arcadia-hub-repo-item ${row.repo.toLowerCase() === activeRepo ? "is-active" : ""}`
+      });
+      const header = item.createDiv({ cls: "arcadia-hub-repo-header" });
+      const name = header.createEl("a", {
+        text: (_g = (_f = row.summary) == null ? void 0 : _f.fullName) != null ? _g : row.repo,
+        cls: "arcadia-hub-repo-name arcadia-hub-overview-name",
+        attr: { "aria-label": "Set as active repository and show its issues" }
+      });
+      name.addEventListener("click", (e) => {
+        var _a2, _b2;
+        e.preventDefault();
+        this.onOpenRepo((_b2 = (_a2 = row.summary) == null ? void 0 : _a2.fullName) != null ? _b2 : row.repo);
+      });
+      const removeBtn = header.createEl("button", {
+        cls: "clickable-icon arcadia-hub-overview-remove",
+        attr: { "aria-label": `Remove ${row.repo} from the overview` }
+      });
+      (0, import_obsidian2.setIcon)(removeBtn, "x");
+      removeBtn.addEventListener("click", () => this.removeRepo(row.repo));
+      if (!row.summary) {
+        item.createEl("p", { text: `Error: ${(_h = row.error) != null ? _h : "unknown"}`, cls: "arcadia-hub-error" });
+        continue;
+      }
+      const s = row.summary;
+      const stats = item.createDiv({ cls: "arcadia-hub-repo-stats" });
+      stats.createSpan({ text: `${s.openIssues} open issue${s.openIssues === 1 ? "" : "s"}` });
+      stats.createSpan({ text: `${s.openPRs} open PR${s.openPRs === 1 ? "" : "s"}` });
+      if (s.pushedAt)
+        stats.createSpan({ text: `pushed ${formatRelativeDate(s.pushedAt)}` });
+      if (s.latest) {
+        const latest = item.createDiv({ cls: "arcadia-hub-overview-latest" });
+        latest.createSpan({
+          text: `Latest ${s.latest.isPullRequest ? "PR" : "issue"}: `,
+          cls: "arcadia-hub-muted"
+        });
+        const link = latest.createEl("a", {
+          text: `#${s.latest.number} ${s.latest.title}`,
+          cls: "arcadia-hub-link",
+          href: s.latest.url
+        });
+        const url = s.latest.url;
+        link.addEventListener("click", (e) => {
+          e.preventDefault();
+          window.open(url, "_blank");
+        });
+        latest.createSpan({
+          text: ` \xB7 updated ${formatRelativeDate(s.latest.updatedAt)}`,
+          cls: "arcadia-hub-muted"
+        });
+      }
+    }
+  }
+};
+
 // src/settings.ts
-var ArcadiaHubSettingTab = class extends import_obsidian2.PluginSettingTab {
+var ArcadiaHubSettingTab = class extends import_obsidian3.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -108,8 +391,8 @@ var ArcadiaHubSettingTab = class extends import_obsidian2.PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    new import_obsidian2.Setting(containerEl).setName("GitHub integration").setHeading();
-    new import_obsidian2.Setting(containerEl).setName("Personal access token").setDesc("GitHub token with repo scope. Stored locally in this vault's plugin settings.").addText((text) => {
+    new import_obsidian3.Setting(containerEl).setName("GitHub integration").setHeading();
+    new import_obsidian3.Setting(containerEl).setName("Personal access token").setDesc("GitHub token with repo scope. Stored locally in this vault's plugin settings.").addText((text) => {
       text.setPlaceholder("ghp_xxxxxxxxxxxxxxxxxxxx").setValue(this.plugin.settings.githubToken).onChange((value) => {
         this.plugin.settings.githubToken = value.trim();
         void this.plugin.saveSettings();
@@ -117,19 +400,19 @@ var ArcadiaHubSettingTab = class extends import_obsidian2.PluginSettingTab {
       text.inputEl.type = "password";
       text.inputEl.setAttribute("autocomplete", "off");
     });
-    new import_obsidian2.Setting(containerEl).setName("Default repository").setDesc("Format: owner/repo (e.g. octocat/hello-world)").addText(
+    new import_obsidian3.Setting(containerEl).setName("Default repository").setDesc("Format: owner/repo (e.g. octocat/hello-world)").addText(
       (text) => text.setPlaceholder("Owner/repo").setValue(this.plugin.settings.defaultRepo).onChange((value) => {
         this.plugin.settings.defaultRepo = value.trim();
         void this.plugin.saveSettings();
       })
     );
-    new import_obsidian2.Setting(containerEl).setName("Show closed issues").setDesc("Include closed issues in the issues list").addToggle(
+    new import_obsidian3.Setting(containerEl).setName("Show closed issues").setDesc("Include closed issues in the issues list").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.showClosedIssues).onChange((value) => {
         this.plugin.settings.showClosedIssues = value;
         void this.plugin.saveSettings();
       })
     );
-    new import_obsidian2.Setting(containerEl).setName("Issues per page").setDesc("Number of issues to load per page (1-100)").addText(
+    new import_obsidian3.Setting(containerEl).setName("Issues per page").setDesc("Number of issues to load per page (1-100)").addText(
       (text) => text.setPlaceholder("25").setValue(String(this.plugin.settings.issuesPerPage)).onChange((value) => {
         const num = parseInt(value, 10);
         if (!isNaN(num) && num >= 1 && num <= 100) {
@@ -138,7 +421,7 @@ var ArcadiaHubSettingTab = class extends import_obsidian2.PluginSettingTab {
         }
       })
     );
-    new import_obsidian2.Setting(containerEl).setName("Auto-refresh interval").setDesc("Minutes between automatic refreshes. Set to 0 for manual refresh only. Maximum 1440 (one day).").addText(
+    new import_obsidian3.Setting(containerEl).setName("Auto-refresh interval").setDesc("Minutes between automatic refreshes. Set to 0 for manual refresh only. Maximum 1440 (one day).").addText(
       (text) => text.setPlaceholder("0").setValue(String(this.plugin.settings.autoRefreshMinutes)).onChange((value) => {
         const num = parseInt(value, 10);
         if (!isNaN(num) && num >= 0 && num <= MAX_AUTO_REFRESH_MINUTES) {
@@ -147,70 +430,100 @@ var ArcadiaHubSettingTab = class extends import_obsidian2.PluginSettingTab {
         }
       })
     );
-    new import_obsidian2.Setting(containerEl).setName("License").setHeading();
-    const licenseStatus = this.plugin.settings.licenseStatus;
-    const isPro = this.plugin.settings.isPro && (licenseStatus == null ? void 0 : licenseStatus.valid);
-    const statusDesc = isPro ? `active${(licenseStatus == null ? void 0 : licenseStatus.customerEmail) ? ` (${licenseStatus.customerEmail})` : ""}${(licenseStatus == null ? void 0 : licenseStatus.expiresAt) ? ` - expires ${licenseStatus.expiresAt}` : ""}` : "No active license. Enter your license key and click validate.";
-    const licenseStatusEl = containerEl.createEl("p", {
-      text: `License status: ${statusDesc}`,
-      cls: isPro ? "mod-success" : "mod-warning"
+    new import_obsidian3.Setting(containerEl).setName("Premium features").setHeading();
+    containerEl.createEl("p", {
+      text: "Premium adds the Actions view, the multi-repo overview, and issue-to-note sync. These settings take effect once a license is active.",
+      cls: "setting-item-description"
     });
-    new import_obsidian2.Setting(containerEl).setName("License key").setDesc("Enter your premium license key.").addText(
-      (text) => text.setPlaceholder("Xxxx-xxxx-xxxx-xxxx").setValue(this.plugin.settings.licenseKey).onChange((value) => {
-        this.plugin.settings.licenseKey = value.trim();
+    new import_obsidian3.Setting(containerEl).setName("Overview repositories").setDesc(`Repositories shown in the multi-repo overview, one owner/repo per line (up to ${MAX_OVERVIEW_REPOS}). You can also add and remove them from the Overview tab.`).addTextArea((text) => {
+      text.setPlaceholder("Owner/repo").setValue(this.plugin.settings.overviewRepos.join("\n")).onChange((value) => {
+        const seen = /* @__PURE__ */ new Set();
+        const repos = [];
+        for (const line of value.split(/\r?\n/)) {
+          const repo = normalizeRepoInput(line);
+          if (!repo || seen.has(repo.toLowerCase()))
+            continue;
+          seen.add(repo.toLowerCase());
+          repos.push(repo);
+        }
+        this.plugin.settings.overviewRepos = repos.slice(0, MAX_OVERVIEW_REPOS);
         void this.plugin.saveSettings();
+      });
+      text.inputEl.rows = 5;
+    });
+    new import_obsidian3.Setting(containerEl).setName("Issue notes folder").setDesc('Folder for notes created by "Import GitHub issue as note". Leave empty for the vault root.').addText(
+      (text) => text.setPlaceholder("GitHub issues").setValue(this.plugin.settings.issueNotesFolder).onChange((value) => {
+        this.plugin.settings.issueNotesFolder = value.trim();
+        void this.plugin.saveSettings();
+      })
+    );
+    new import_obsidian3.Setting(containerEl).setName("License").setHeading();
+    const licenseStatusEl = containerEl.createEl("p");
+    this.renderLicenseStatus(licenseStatusEl);
+    new import_obsidian3.Setting(containerEl).setName("License key").setDesc("Enter your Arcadia Hub Premium license key. Only the key is sent to Lemon Squeezy to check it.").addText(
+      (text) => text.setPlaceholder("Xxxx-xxxx-xxxx-xxxx").setValue(this.plugin.settings.licenseKey).onChange((value) => {
+        const key = value.trim();
+        if (key === this.plugin.settings.licenseKey)
+          return;
+        this.plugin.settings.licenseKey = key;
+        this.plugin.settings.licenseStatus = null;
+        void this.plugin.saveSettings();
+        this.renderLicenseStatus(licenseStatusEl);
       })
     ).addButton(
       (btn) => btn.setButtonText("Validate").setCta().onClick(() => {
-        const key = this.plugin.settings.licenseKey.trim();
-        if (!key) {
+        if (!this.plugin.settings.licenseKey.trim()) {
           licenseStatusEl.setText("License status: enter a license key first.");
           return;
         }
         btn.setButtonText("Checking...").setDisabled(true);
-        void validateLicense(key).then((result) => {
+        void this.plugin.refreshLicense().then((status) => {
           btn.setButtonText("Validate").setDisabled(false);
-          if (result.offline) {
-            licenseStatusEl.setText(
-              "License status: could not reach the license server. Check your connection and try again. A previously validated license keeps working for up to 14 days offline."
-            );
-            return;
-          }
-          const status = result.status;
-          if (!status)
-            return;
-          this.plugin.settings.licenseStatus = status;
-          this.plugin.settings.isPro = status.valid;
-          void this.plugin.saveSettings();
-          if (status.valid) {
-            licenseStatusEl.setText(`License status: active${status.customerEmail ? ` (${status.customerEmail})` : ""}`);
-            licenseStatusEl.className = "mod-success";
-          } else {
-            licenseStatusEl.setText("License status: invalid or expired. Check your key and try again.");
-            licenseStatusEl.className = "mod-warning";
-          }
+          this.renderLicenseStatus(licenseStatusEl);
+          if (status == null ? void 0 : status.valid)
+            new import_obsidian3.Notice("Arcadia Hub Premium activated.");
+          void this.plugin.refreshHubView(false);
         });
       })
     );
-    new import_obsidian2.Setting(containerEl).addButton(
-      (btn) => btn.setButtonText("Get premium").onClick(() => {
-        window.open("https://arcadia-studio.lemonsqueezy.com", "_blank");
+    new import_obsidian3.Setting(containerEl).setName("Subscription").setDesc("Premium is a subscription. Buy or manage it at the Arcadia Studio store.").addButton(
+      (btn) => btn.setButtonText("Open store").onClick(() => {
+        window.open(STORE_URL, "_blank");
       })
     );
-    new import_obsidian2.Setting(containerEl).setName("Additional modules").setHeading();
-    new import_obsidian2.Setting(containerEl).setName("Claude Code bridge").setDesc("Coming soon: server integration, session history, config editor.").setDisabled(true);
-    new import_obsidian2.Setting(containerEl).setName("Audio notebook sync").setDesc("Coming soon: push notes to generate audio overviews and pull them back into your vault.").setDisabled(true);
-    new import_obsidian2.Setting(containerEl).setName("AI router").setDesc("Coming soon: route content to AI providers from context menu.").setDisabled(true);
+  }
+  renderLicenseStatus(el) {
+    var _a;
+    const status = this.plugin.settings.licenseStatus;
+    const active = this.plugin.isPremium();
+    let desc;
+    if (!this.plugin.settings.licenseKey.trim()) {
+      desc = "no license key. The free GitHub module works without one.";
+    } else if (!status) {
+      desc = "not checked yet. Click validate.";
+    } else if (status.valid) {
+      desc = `active${status.customerEmail ? ` (${status.customerEmail})` : ""}${status.expiresAt ? `, renews or expires ${new Date(status.expiresAt).toLocaleDateString()}` : ""}`;
+    } else if (status.offline && active) {
+      const expiry = graceExpiryDate(status);
+      desc = `active offline: the license server could not be reached. Premium keeps working until ${expiry ? expiry.toLocaleDateString() : "the license is revalidated"}.`;
+    } else if (status.offline) {
+      desc = status.lastValidated ? "the license server has been unreachable for over 14 days. Premium is paused until the license can be revalidated." : "could not reach the license server. Check your connection and try again.";
+    } else {
+      desc = `invalid. ${(_a = status.message) != null ? _a : "The key is invalid or expired."}`;
+    }
+    el.setText(`License status: ${desc}`);
+    el.className = active ? "mod-success" : "mod-warning";
   }
 };
 
 // src/github/github-api.ts
-var import_obsidian3 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 var GITHUB_API = "https://api.github.com";
 var CACHE_TTL_MS = 6e4;
 var RATE_LIMIT_NOTICE_COOLDOWN_MS = 5 * 6e4;
 var PAGE_SIZE = 100;
 var MAX_LIST_PAGES = 10;
+var MAX_COMMENT_PAGES = 10;
 function mapRepo(r) {
   return {
     owner: r.owner.login,
@@ -224,7 +537,7 @@ function mapRepo(r) {
   };
 }
 function mapIssue(i) {
-  var _a;
+  var _a, _b, _c, _d;
   return {
     number: i.number,
     title: i.title,
@@ -235,11 +548,56 @@ function mapIssue(i) {
       (l) => typeof l === "string" ? { name: l, color: "" } : { name: l.name, color: l.color }
     ),
     assignee: (_a = i.assignee) == null ? void 0 : _a.login,
+    assignees: ((_b = i.assignees) != null ? _b : []).map((a) => a.login),
+    // user is null for deleted ("ghost") accounts
+    author: (_d = (_c = i.user) == null ? void 0 : _c.login) != null ? _d : "ghost",
+    isPullRequest: i.pull_request !== void 0 && i.pull_request !== null,
     createdAt: i.created_at,
     updatedAt: i.updated_at,
     commentsCount: i.comments,
     url: i.html_url
   };
+}
+function mapComment(c) {
+  var _a, _b;
+  return {
+    id: c.id,
+    author: (_b = (_a = c.user) == null ? void 0 : _a.login) != null ? _b : "ghost",
+    body: c.body || "",
+    createdAt: c.created_at,
+    updatedAt: c.updated_at,
+    url: c.html_url
+  };
+}
+function mapWorkflowRun(r) {
+  var _a, _b, _c, _d, _e, _f;
+  const firstCommitLine = ((_b = (_a = r.head_commit) == null ? void 0 : _a.message) != null ? _b : "").split("\n")[0];
+  return {
+    id: r.id,
+    workflowName: r.name || "Workflow",
+    title: r.display_title || firstCommitLine || "",
+    runNumber: r.run_number,
+    status: r.status || "unknown",
+    conclusion: r.conclusion,
+    branch: r.head_branch || "",
+    event: r.event,
+    actor: (_f = (_e = (_c = r.triggering_actor) == null ? void 0 : _c.login) != null ? _e : (_d = r.actor) == null ? void 0 : _d.login) != null ? _f : "ghost",
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    url: r.html_url
+  };
+}
+function lastPageFromLink(link) {
+  if (!link)
+    return null;
+  for (const part of link.split(",")) {
+    if (!/rel="last"/.test(part))
+      continue;
+    const match = /[?&]page=(\d+)/.exec(part);
+    if (match)
+      return parseInt(match[1], 10);
+  }
+  return null;
 }
 function mapPR(p) {
   var _a, _b;
@@ -302,6 +660,10 @@ var GitHubAPI = class {
     this.cache.set(key, { data, timestamp: Date.now() });
   }
   async request(path, method = "GET", body) {
+    return (await this.requestWithResponse(path, method, body)).data;
+  }
+  /** Like request(), but also returns the raw response so callers can read headers. */
+  async requestWithResponse(path, method = "GET", body) {
     if (!this.token) {
       throw new Error(
         "GitHub token not configured. Add a personal access token in the plugin settings."
@@ -322,7 +684,7 @@ var GitHubAPI = class {
     }
     let response;
     try {
-      response = await (0, import_obsidian3.requestUrl)(params);
+      response = await (0, import_obsidian4.requestUrl)(params);
     } catch (e) {
       throw new Error("Could not reach GitHub. Check your internet connection.");
     }
@@ -336,7 +698,7 @@ var GitHubAPI = class {
         const now = Date.now();
         if (parsed < 10 && response.status < 400 && now - this.lastRateLimitNotice > RATE_LIMIT_NOTICE_COOLDOWN_MS) {
           this.lastRateLimitNotice = now;
-          new import_obsidian3.Notice(
+          new import_obsidian4.Notice(
             `GitHub API rate limit low (${parsed} requests remaining).`
           );
         }
@@ -365,7 +727,7 @@ var GitHubAPI = class {
         `GitHub API error (HTTP ${response.status}): ${this.extractApiMessage(response)}`
       );
     }
-    return response.json;
+    return { data: response.json, response };
   }
   getHeader(response, name) {
     if (response.headers[name] !== void 0)
@@ -518,48 +880,93 @@ var GitHubAPI = class {
     this.setCache(cacheKey, pr);
     return pr;
   }
+  /**
+   * Full issue details for issue-to-note sync. Bypasses the cache so a
+   * refresh always reflects GitHub's current state.
+   */
+  async getIssueFresh(repo, issueNumber) {
+    const issue = mapIssue(
+      await this.request(`${this.repoPath(repo)}/issues/${issueNumber}`)
+    );
+    this.setCache(`issue:${repo}:${issueNumber}`, issue);
+    return issue;
+  }
+  /** All comments on an issue or pull request, oldest first (capped at 1,000). */
+  async getIssueComments(repo, issueNumber) {
+    const path = `${this.repoPath(repo)}/issues/${issueNumber}/comments`;
+    const all = [];
+    for (let page = 1; page <= MAX_COMMENT_PAGES; page++) {
+      const batch = await this.request(
+        `${path}?per_page=${PAGE_SIZE}&page=${page}`
+      );
+      all.push(...batch);
+      if (batch.length < PAGE_SIZE)
+        break;
+    }
+    return all.map(mapComment);
+  }
+  /** Most recent GitHub Actions workflow runs for a repository. */
+  async getWorkflowRuns(repo, perPage = 30) {
+    var _a;
+    const cacheKey = `runs:${repo}:${perPage}`;
+    const cached = this.getCached(cacheKey);
+    if (cached)
+      return cached;
+    const data = await this.request(
+      `${this.repoPath(repo)}/actions/runs?per_page=${perPage}`
+    );
+    const runs = ((_a = data.workflow_runs) != null ? _a : []).map(mapWorkflowRun);
+    this.setCache(cacheKey, runs);
+    return runs;
+  }
+  /**
+   * Open issue and pull request counts plus latest activity for one
+   * repository. Uses three core-API requests: the repository, a one-item
+   * page of open pull requests (the Link header gives the total), and the
+   * most recently updated issue or pull request.
+   */
+  async getRepoSummary(repo) {
+    var _a, _b;
+    const cacheKey = `summary:${repo}`;
+    const cached = this.getCached(cacheKey);
+    if (cached)
+      return cached;
+    const base = this.repoPath(repo);
+    const [details, prPage, latestPage] = await Promise.all([
+      this.request(base),
+      this.requestWithResponse(`${base}/pulls?state=open&per_page=1`),
+      this.request(`${base}/issues?state=all&sort=updated&direction=desc&per_page=1`)
+    ]);
+    const openPRs = (_a = lastPageFromLink(this.getHeader(prPage.response, "link"))) != null ? _a : prPage.data.length;
+    const latestRaw = latestPage[0];
+    const summary = {
+      fullName: details.full_name,
+      url: details.html_url,
+      // GitHub's open_issues_count includes open pull requests
+      openIssues: Math.max(0, details.open_issues_count - openPRs),
+      openPRs,
+      pushedAt: (_b = details.pushed_at) != null ? _b : details.updated_at,
+      latest: latestRaw ? {
+        number: latestRaw.number,
+        title: latestRaw.title,
+        isPullRequest: latestRaw.pull_request !== void 0 && latestRaw.pull_request !== null,
+        updatedAt: latestRaw.updated_at,
+        url: latestRaw.html_url
+      } : null
+    };
+    this.setCache(cacheKey, summary);
+    return summary;
+  }
   getRateLimitRemaining() {
     return this.rateLimitRemaining;
   }
 };
 
 // src/hub-view.ts
+var import_obsidian7 = require("obsidian");
+
+// src/github/issues-view.ts
 var import_obsidian5 = require("obsidian");
-
-// src/github/issues-view.ts
-var import_obsidian4 = require("obsidian");
-
-// src/utils.ts
-var HEX_COLOR = /^[0-9a-f]{6}$/i;
-function applyLabelColor(el, color) {
-  if (!HEX_COLOR.test(color))
-    return;
-  const r = parseInt(color.substring(0, 2), 16);
-  const g = parseInt(color.substring(2, 4), 16);
-  const b = parseInt(color.substring(4, 6), 16);
-  const brightness = (r * 299 + g * 587 + b * 114) / 1e3;
-  el.setCssProps({
-    "--arcadia-hub-label-bg": `#${color}`,
-    "--arcadia-hub-label-fg": brightness > 128 ? "#000" : "#fff"
-  });
-}
-function formatRelativeDate(iso) {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime()))
-    return "";
-  const diffDays = Math.floor((Date.now() - date.getTime()) / (1e3 * 60 * 60 * 24));
-  if (diffDays <= 0)
-    return "today";
-  if (diffDays === 1)
-    return "yesterday";
-  if (diffDays < 30)
-    return `${diffDays}d ago`;
-  if (diffDays < 365)
-    return `${Math.floor(diffDays / 30)}mo ago`;
-  return `${Math.floor(diffDays / 365)}y ago`;
-}
-
-// src/github/issues-view.ts
 var IssuesView = class {
   constructor(plugin, containerEl, component) {
     /** Parent for rendered issue bodies; replaced each time the list is redrawn. */
@@ -670,9 +1077,10 @@ var IssuesView = class {
     if (!listEl)
       return;
     listEl.empty();
+    const repo = this.plugin.getActiveRepo();
     if (this.markdownComponent)
       this.component.removeChild(this.markdownComponent);
-    const markdownComponent = this.component.addChild(new import_obsidian4.Component());
+    const markdownComponent = this.component.addChild(new import_obsidian5.Component());
     this.markdownComponent = markdownComponent;
     let filtered = this.issues;
     if (this.labelFilter) {
@@ -738,7 +1146,7 @@ var IssuesView = class {
       if (this.expandedIssue === issue.number) {
         const body = item.createDiv({ cls: "arcadia-hub-issue-body" });
         if (issue.body) {
-          import_obsidian4.MarkdownRenderer.render(
+          import_obsidian5.MarkdownRenderer.render(
             this.plugin.app,
             issue.body,
             body,
@@ -760,6 +1168,23 @@ var IssuesView = class {
         openLink.addEventListener("click", (e) => {
           e.preventDefault();
           window.open(issue.url, "_blank");
+        });
+        const saveBtn = actions.createEl("button", {
+          text: this.plugin.isPremium() ? "Save as note" : "Save as note (premium)",
+          cls: "arcadia-hub-btn arcadia-hub-btn-small"
+        });
+        saveBtn.addEventListener("click", () => {
+          const save = () => {
+            saveBtn.disabled = true;
+            void this.plugin.issueNotes.importIssue({ repo, number: issue.number }).then(async (file) => {
+              if (file)
+                await this.plugin.openFile(file);
+            }).finally(() => {
+              saveBtn.disabled = false;
+            });
+          };
+          if (this.plugin.requirePremium(PREMIUM_FEATURES.issueNotes, save))
+            save();
         });
       }
     }
@@ -1057,20 +1482,271 @@ var ReposView = class {
   }
 };
 
+// src/github/actions-view.ts
+var RUNS_TO_LOAD = 30;
+var FAILED_CONCLUSIONS = /* @__PURE__ */ new Set(["failure", "timed_out", "startup_failure", "action_required"]);
+function runOutcome(run) {
+  if (run.status !== "completed")
+    return "running";
+  if (run.conclusion === "success")
+    return "success";
+  if (run.conclusion && FAILED_CONCLUSIONS.has(run.conclusion))
+    return "failure";
+  return "neutral";
+}
+function outcomeLabel(run) {
+  var _a;
+  if (run.status !== "completed")
+    return run.status.replace(/_/g, " ");
+  return ((_a = run.conclusion) != null ? _a : "completed").replace(/_/g, " ");
+}
+var ActionsView = class {
+  constructor(plugin, containerEl, component) {
+    this.runs = [];
+    this.filter = "all";
+    this.branchFilter = "";
+    /** Incremented per load so a slow, superseded response is discarded. */
+    this.loadToken = 0;
+    this.listEl = null;
+    this.summaryEl = null;
+    this.plugin = plugin;
+    this.containerEl = containerEl;
+    this.component = component;
+  }
+  async render() {
+    this.containerEl.empty();
+    const repo = this.plugin.getActiveRepo();
+    if (!repo) {
+      this.containerEl.createEl("p", {
+        text: "No repository configured. Set a default repo in settings or pick one in the Repos tab.",
+        cls: "arcadia-hub-empty-state"
+      });
+      return;
+    }
+    const filterBar = this.containerEl.createDiv({ cls: "arcadia-hub-filter-bar" });
+    const toggle = filterBar.createDiv({ cls: "arcadia-hub-state-toggle" });
+    const filters = [
+      { label: "All", value: "all" },
+      { label: "Failed", value: "failed" },
+      { label: "Running", value: "running" }
+    ];
+    for (const f of filters) {
+      const btn = toggle.createEl("button", {
+        text: f.label,
+        cls: `arcadia-hub-toggle-btn ${this.filter === f.value ? "is-active" : ""}`
+      });
+      btn.addEventListener("click", () => {
+        this.filter = f.value;
+        toggle.querySelectorAll(".arcadia-hub-toggle-btn").forEach((b) => b.removeClass("is-active"));
+        btn.addClass("is-active");
+        this.renderRuns();
+      });
+    }
+    const branchInput = filterBar.createEl("input", {
+      type: "text",
+      placeholder: "Filter by branch...",
+      cls: "arcadia-hub-label-filter"
+    });
+    branchInput.value = this.branchFilter;
+    branchInput.addEventListener("input", () => {
+      this.branchFilter = branchInput.value.trim().toLowerCase();
+      this.renderRuns();
+    });
+    this.summaryEl = this.containerEl.createDiv({ cls: "arcadia-hub-muted arcadia-hub-summary" });
+    const listEl = this.containerEl.createDiv({ cls: "arcadia-hub-run-list" });
+    this.listEl = listEl;
+    const token = ++this.loadToken;
+    listEl.createDiv({ cls: "arcadia-hub-loading", text: "Loading workflow runs..." });
+    try {
+      const runs = await this.plugin.githubAPI.getWorkflowRuns(repo, RUNS_TO_LOAD);
+      if (token !== this.loadToken || !listEl.isConnected)
+        return;
+      this.runs = runs;
+      this.renderRuns();
+    } catch (err) {
+      if (token !== this.loadToken || !listEl.isConnected)
+        return;
+      listEl.empty();
+      listEl.createEl("p", {
+        text: `Error: ${err.message}`,
+        cls: "arcadia-hub-error"
+      });
+    }
+  }
+  renderRuns() {
+    const listEl = this.listEl;
+    if (!listEl || !listEl.isConnected)
+      return;
+    listEl.empty();
+    if (this.summaryEl) {
+      const counts = { success: 0, failure: 0, running: 0, neutral: 0 };
+      for (const run of this.runs)
+        counts[runOutcome(run)]++;
+      this.summaryEl.setText(
+        this.runs.length === 0 ? "" : `Last ${this.runs.length} runs: ${counts.success} passed, ${counts.failure} failed, ${counts.running} running`
+      );
+    }
+    const filtered = this.runs.filter((run) => {
+      const outcome = runOutcome(run);
+      if (this.filter === "failed" && outcome !== "failure")
+        return false;
+      if (this.filter === "running" && outcome !== "running")
+        return false;
+      if (this.branchFilter && !run.branch.toLowerCase().includes(this.branchFilter))
+        return false;
+      return true;
+    });
+    if (filtered.length === 0) {
+      listEl.createEl("p", {
+        text: this.runs.length === 0 ? "No workflow runs found. This repository may not use GitHub Actions." : "No runs match the current filter.",
+        cls: "arcadia-hub-empty-state"
+      });
+      return;
+    }
+    for (const run of filtered) {
+      const outcome = runOutcome(run);
+      const item = listEl.createDiv({ cls: `arcadia-hub-run-item arcadia-hub-run-${outcome}` });
+      const header = item.createDiv({ cls: "arcadia-hub-run-header" });
+      header.createSpan({
+        text: outcomeLabel(run),
+        cls: `arcadia-hub-run-status arcadia-hub-run-status-${outcome}`
+      });
+      header.createSpan({
+        text: `${run.workflowName} #${run.runNumber}`,
+        cls: "arcadia-hub-run-name"
+      });
+      if (run.title) {
+        item.createDiv({ text: run.title, cls: "arcadia-hub-run-title" });
+      }
+      const meta = item.createDiv({ cls: "arcadia-hub-pr-meta" });
+      if (run.branch) {
+        meta.createSpan({ text: run.branch, cls: "arcadia-hub-pr-branch" });
+      }
+      meta.createSpan({ text: run.event.replace(/_/g, " "), cls: "arcadia-hub-date" });
+      meta.createSpan({ text: `by ${run.actor}`, cls: "arcadia-hub-date" });
+      meta.createSpan({ text: formatRelativeDate(run.createdAt), cls: "arcadia-hub-date" });
+      const openLink = meta.createEl("a", {
+        text: "Open in GitHub",
+        cls: "arcadia-hub-link",
+        href: run.url
+      });
+      openLink.addEventListener("click", (e) => {
+        e.preventDefault();
+        window.open(run.url, "_blank");
+      });
+    }
+  }
+};
+
+// src/premium-modal.ts
+var import_obsidian6 = require("obsidian");
+var FEATURE_SUMMARY = "Premium adds the Actions view, the multi-repo overview, and issue-to-note sync. It is a subscription; the free GitHub module stays free.";
+var PremiumModal = class extends import_obsidian6.Modal {
+  constructor(app, plugin, featureName, onUnlock) {
+    super(app);
+    this.textInputEl = null;
+    this.plugin = plugin;
+    this.featureName = featureName;
+    this.onUnlock = onUnlock;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.addClass("arcadia-hub-premium-modal");
+    new import_obsidian6.Setting(contentEl).setName("Premium feature").setHeading();
+    contentEl.createEl("p", {
+      text: `${this.featureName} is part of Arcadia Hub Premium.`
+    });
+    contentEl.createEl("p", {
+      text: FEATURE_SUMMARY,
+      cls: "setting-item-description"
+    });
+    contentEl.createEl("p", {
+      text: "Subscribe to unlock it, or enter your existing license key below.",
+      cls: "setting-item-description"
+    });
+    let licenseKey = this.plugin.settings.licenseKey;
+    new import_obsidian6.Setting(contentEl).setName("License key").setDesc("Enter your license key").addText((text) => {
+      this.textInputEl = text.inputEl;
+      text.setPlaceholder("Xxxx-xxxx-xxxx-xxxx").setValue(licenseKey).onChange((value) => {
+        licenseKey = value.trim();
+      });
+    });
+    const feedbackEl = contentEl.createEl("p", {
+      cls: "setting-item-description"
+    });
+    new import_obsidian6.Setting(contentEl).addButton(
+      (btn) => btn.setButtonText("Subscribe").setCta().onClick(() => {
+        window.open(STORE_URL, "_blank");
+      })
+    ).addButton(
+      (btn) => btn.setButtonText("Activate").onClick(() => {
+        var _a;
+        if (!licenseKey) {
+          feedbackEl.setText("Enter a license key first.");
+          (_a = this.textInputEl) == null ? void 0 : _a.focus();
+          return;
+        }
+        btn.setButtonText("Checking...").setDisabled(true);
+        void this.activate(licenseKey, feedbackEl).finally(() => {
+          btn.setButtonText("Activate").setDisabled(false);
+        });
+      })
+    );
+  }
+  async activate(licenseKey, feedbackEl) {
+    var _a, _b;
+    if (licenseKey !== this.plugin.settings.licenseKey) {
+      this.plugin.settings.licenseKey = licenseKey;
+      this.plugin.settings.licenseStatus = null;
+      await this.plugin.saveSettings();
+    }
+    const status = await this.plugin.refreshLicense();
+    if (status == null ? void 0 : status.offline) {
+      feedbackEl.setText("Could not reach the license server. Check your connection and try again.");
+      return;
+    }
+    if ((status == null ? void 0 : status.valid) && this.plugin.isPremium()) {
+      new import_obsidian6.Notice("Arcadia Hub Premium activated.");
+      this.close();
+      (_a = this.onUnlock) == null ? void 0 : _a.call(this);
+      return;
+    }
+    feedbackEl.setText((_b = status == null ? void 0 : status.message) != null ? _b : "License key is invalid or expired. Check your key and try again.");
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
 // src/hub-view.ts
 var HUB_VIEW_TYPE = "arcadia-hub-view";
-var HubView = class extends import_obsidian5.ItemView {
+var TABS = [
+  { label: "Issues", value: "issues" },
+  { label: "PRs", value: "prs" },
+  { label: "Repos", value: "repos" },
+  {
+    label: "Actions",
+    value: "actions",
+    premium: PREMIUM_FEATURES.actions,
+    pitch: "See recent GitHub Actions workflow runs for the active repository, with status, branch, trigger, and a link to each run. Filter by failed or running runs and by branch."
+  },
+  {
+    label: "Overview",
+    value: "overview",
+    premium: PREMIUM_FEATURES.overview,
+    pitch: "Watch up to 20 repositories at once: open issues, open pull requests, last push, and the most recently updated issue or pull request for each."
+  }
+];
+var HubView = class extends import_obsidian7.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.activeTab = "issues";
     this.contentArea = null;
+    this.tabBar = null;
     this.repoDisplay = null;
     this.statusDot = null;
     /** Owns everything the current tab renders (e.g. Markdown children); replaced on every render. */
     this.tabComponent = null;
-    this.issuesView = null;
-    this.prView = null;
-    this.reposView = null;
     this.plugin = plugin;
   }
   getViewType() {
@@ -1096,37 +1772,51 @@ var HubView = class extends import_obsidian5.ItemView {
       cls: "arcadia-hub-refresh-btn clickable-icon",
       attr: { "aria-label": "Refresh" }
     });
-    (0, import_obsidian5.setIcon)(refreshBtn, "refresh-cw");
+    (0, import_obsidian7.setIcon)(refreshBtn, "refresh-cw");
     refreshBtn.addEventListener("click", () => {
       void this.refresh();
     });
     this.repoDisplay = header.createDiv({ cls: "arcadia-hub-active-repo" });
     this.renderHeaderState();
-    const tabBar = container.createDiv({ cls: "arcadia-hub-tab-bar" });
-    const tabs = [
-      { label: "Issues", value: "issues" },
-      { label: "Pull requests", value: "prs" },
-      { label: "Repos", value: "repos" }
-    ];
-    for (const tab of tabs) {
-      const tabBtn = tabBar.createEl("button", {
-        text: tab.label,
-        cls: `arcadia-hub-tab ${this.activeTab === tab.value ? "is-active" : ""}`,
-        attr: { "data-tab": tab.value }
-      });
-      tabBtn.addEventListener("click", () => {
-        void this.setTab(tab.value);
-      });
-    }
+    this.tabBar = container.createDiv({ cls: "arcadia-hub-tab-bar" });
     this.contentArea = container.createDiv({ cls: "arcadia-hub-content" });
     await this.renderActiveTab();
   }
-  async setTab(tab) {
+  /**
+   * Switches tabs. When a free user opens a premium tab themselves, the
+   * upgrade modal names the feature; background re-renders never pop it up.
+   */
+  async setTab(tab, userInitiated = false) {
     this.activeTab = tab;
-    this.containerEl.querySelectorAll(".arcadia-hub-tab").forEach((btn) => {
-      btn.toggleClass("is-active", btn.dataset.tab === tab);
-    });
+    const def = TABS.find((t) => t.value === tab);
+    if (userInitiated && (def == null ? void 0 : def.premium) && !this.plugin.isPremium()) {
+      new PremiumModal(this.app, this.plugin, def.premium, () => {
+        void this.renderActiveTab();
+      }).open();
+    }
     await this.renderActiveTab();
+  }
+  renderTabBar() {
+    const tabBar = this.tabBar;
+    if (!tabBar)
+      return;
+    tabBar.empty();
+    const premium = this.plugin.isPremium();
+    for (const tab of TABS) {
+      const tabBtn = tabBar.createEl("button", {
+        cls: `arcadia-hub-tab ${this.activeTab === tab.value ? "is-active" : ""}`,
+        attr: { "data-tab": tab.value }
+      });
+      tabBtn.createSpan({ text: tab.label });
+      if (tab.premium && !premium) {
+        const lock = tabBtn.createSpan({ cls: "arcadia-hub-tab-lock" });
+        (0, import_obsidian7.setIcon)(lock, "lock");
+        tabBtn.setAttribute("aria-label", `${tab.premium} (Premium)`);
+      }
+      tabBtn.addEventListener("click", () => {
+        void this.setTab(tab.value, true);
+      });
+    }
   }
   /**
    * Updates the connection dot and the active repo badge, which change when
@@ -1153,27 +1843,58 @@ var HubView = class extends import_obsidian5.ItemView {
       });
     }
   }
+  renderLocked(def) {
+    const area = this.contentArea;
+    if (!area || !def.premium)
+      return;
+    const panel = area.createDiv({ cls: "arcadia-hub-locked" });
+    const icon = panel.createDiv({ cls: "arcadia-hub-locked-icon" });
+    (0, import_obsidian7.setIcon)(icon, "lock");
+    panel.createEl("p", { text: `${def.premium} is a premium feature.`, cls: "arcadia-hub-locked-title" });
+    if (def.pitch)
+      panel.createEl("p", { text: def.pitch, cls: "arcadia-hub-muted" });
+    const btn = panel.createEl("button", { text: "Unlock premium", cls: "arcadia-hub-btn arcadia-hub-btn-primary" });
+    btn.addEventListener("click", () => {
+      var _a;
+      const premiumName = (_a = def.premium) != null ? _a : "";
+      new PremiumModal(this.app, this.plugin, premiumName, () => {
+        void this.renderActiveTab();
+      }).open();
+    });
+  }
   async renderActiveTab() {
     if (!this.contentArea)
       return;
     this.contentArea.empty();
     this.renderHeaderState();
+    this.renderTabBar();
     if (this.tabComponent)
       this.removeChild(this.tabComponent);
-    const tabComponent = this.addChild(new import_obsidian5.Component());
+    const tabComponent = this.addChild(new import_obsidian7.Component());
     this.tabComponent = tabComponent;
+    const def = TABS.find((t) => t.value === this.activeTab);
+    if ((def == null ? void 0 : def.premium) && !this.plugin.isPremium()) {
+      this.renderLocked(def);
+      return;
+    }
     switch (this.activeTab) {
       case "issues":
-        this.issuesView = new IssuesView(this.plugin, this.contentArea, tabComponent);
-        await this.issuesView.render();
+        await new IssuesView(this.plugin, this.contentArea, tabComponent).render();
         break;
       case "prs":
-        this.prView = new PRView(this.plugin, this.contentArea, tabComponent);
-        await this.prView.render();
+        await new PRView(this.plugin, this.contentArea, tabComponent).render();
         break;
       case "repos":
-        this.reposView = new ReposView(this.plugin, this.contentArea, tabComponent);
-        await this.reposView.render();
+        await new ReposView(this.plugin, this.contentArea, tabComponent).render();
+        break;
+      case "actions":
+        await new ActionsView(this.plugin, this.contentArea, tabComponent).render();
+        break;
+      case "overview":
+        await new OverviewView(this.plugin, this.contentArea, tabComponent, (repo) => {
+          this.activeTab = "issues";
+          this.plugin.setActiveRepo(repo);
+        }).render();
         break;
     }
   }
@@ -1183,10 +1904,8 @@ var HubView = class extends import_obsidian5.ItemView {
     await this.renderActiveTab();
   }
   async onClose() {
-    this.issuesView = null;
-    this.prView = null;
-    this.reposView = null;
     this.contentArea = null;
+    this.tabBar = null;
     this.repoDisplay = null;
     this.statusDot = null;
     this.tabComponent = null;
@@ -1195,8 +1914,8 @@ var HubView = class extends import_obsidian5.ItemView {
 };
 
 // src/github/create-issue-modal.ts
-var import_obsidian6 = require("obsidian");
-var CreateIssueModal = class extends import_obsidian6.Modal {
+var import_obsidian8 = require("obsidian");
+var CreateIssueModal = class extends import_obsidian8.Modal {
   constructor(app, plugin, prefillTitle = "", prefillBody = "") {
     super(app);
     this.selectedLabels = /* @__PURE__ */ new Set();
@@ -1211,7 +1930,7 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("arcadia-hub-create-issue-modal");
-    new import_obsidian6.Setting(contentEl).setName("Create GitHub issue").setHeading();
+    new import_obsidian8.Setting(contentEl).setName("Create GitHub issue").setHeading();
     const repo = this.plugin.getActiveRepo();
     if (!repo) {
       contentEl.createEl("p", {
@@ -1224,12 +1943,12 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
       text: `Repository: ${repo}`,
       cls: "arcadia-hub-modal-repo"
     });
-    new import_obsidian6.Setting(contentEl).setName("Title").addText(
+    new import_obsidian8.Setting(contentEl).setName("Title").addText(
       (text) => text.setPlaceholder("Issue title (required)").setValue(this.titleValue).onChange((value) => {
         this.titleValue = value;
       })
     );
-    const bodySetting = new import_obsidian6.Setting(contentEl).setName("Description");
+    const bodySetting = new import_obsidian8.Setting(contentEl).setName("Description");
     const textArea = bodySetting.controlEl.createEl("textarea", {
       cls: "arcadia-hub-issue-body-input",
       attr: { rows: "10", placeholder: "Issue description (Markdown supported)" }
@@ -1239,7 +1958,7 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
       this.bodyValue = textArea.value;
     });
     const labelsContainer = contentEl.createDiv({ cls: "arcadia-hub-labels-section" });
-    new import_obsidian6.Setting(labelsContainer).setName("Labels").setHeading();
+    new import_obsidian8.Setting(labelsContainer).setName("Labels").setHeading();
     void this.loadLabels(repo, labelsContainer);
     const btnContainer = contentEl.createDiv({ cls: "arcadia-hub-modal-buttons" });
     const createBtn = btnContainer.createEl("button", {
@@ -1301,7 +2020,7 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
     if (this.isSubmitting)
       return;
     if (!this.titleValue.trim()) {
-      new import_obsidian6.Notice("Issue title is required.");
+      new import_obsidian8.Notice("Issue title is required.");
       return;
     }
     const repo = this.plugin.getActiveRepo();
@@ -1319,11 +2038,11 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
         this.bodyValue.trim(),
         Array.from(this.selectedLabels)
       );
-      new import_obsidian6.Notice(`Issue #${issue.number} created successfully.`);
+      new import_obsidian8.Notice(`Issue #${issue.number} created successfully.`);
       this.close();
       void this.plugin.refreshHubView();
     } catch (err) {
-      new import_obsidian6.Notice(`Failed to create issue: ${err.message}`);
+      new import_obsidian8.Notice(`Failed to create issue: ${err.message}`);
     } finally {
       this.isSubmitting = false;
       if (this.createBtnEl) {
@@ -1338,16 +2057,315 @@ var CreateIssueModal = class extends import_obsidian6.Modal {
   }
 };
 
+// src/issue-notes.ts
+var import_obsidian9 = require("obsidian");
+var SYNC_START = "<!-- arcadia-hub:issue:start -->";
+var SYNC_END = "<!-- arcadia-hub:issue:end -->";
+var USER_NOTES_HINT = "<!-- Your own notes go below this line. Refreshing the issue only replaces the synced block above. -->";
+var REPO_PART = "[A-Za-z0-9_.-]+";
+var URL_REF = new RegExp(`^https?://github\\.com/(${REPO_PART})/(${REPO_PART})/(?:issues|pull)/(\\d+)(?:[/?#].*)?$`);
+var SHORT_REF = new RegExp(`^(${REPO_PART})/(${REPO_PART})#(\\d+)$`);
+var NUMBER_REF = /^#?(\d+)$/;
+function parseIssueRef(input, defaultRepo) {
+  const value = input.trim();
+  let match = URL_REF.exec(value);
+  if (match)
+    return { repo: `${match[1]}/${match[2]}`, number: parseInt(match[3], 10) };
+  match = SHORT_REF.exec(value);
+  if (match)
+    return { repo: `${match[1]}/${match[2]}`, number: parseInt(match[3], 10) };
+  match = NUMBER_REF.exec(value);
+  if (match && defaultRepo)
+    return { repo: defaultRepo, number: parseInt(match[1], 10) };
+  return null;
+}
+function neutralizeMarkers(text) {
+  return text.replace(/<!--\s*arcadia-hub:/g, "<!-- arcadia-hub :");
+}
+function oneLine(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
+function isoDate(iso) {
+  return iso ? iso.slice(0, 10) : "";
+}
+function safeFileName(text) {
+  return oneLine(text.replace(/[\\/:*?"<>|#^[\]]/g, " ")).slice(0, 80).trim();
+}
+function buildSyncedBlock(repo, issue, comments) {
+  const kind = issue.isPullRequest ? "Pull request" : "Issue";
+  const lines = [
+    SYNC_START,
+    `# ${neutralizeMarkers(oneLine(issue.title))}`,
+    "",
+    `${kind} [${repo}#${issue.number}](${issue.url}) \xB7 ${issue.state} \xB7 opened by @${issue.author} on ${isoDate(issue.createdAt)}`,
+    "",
+    issue.body.trim() ? neutralizeMarkers(issue.body.trim()) : "_No description provided._",
+    "",
+    `## Comments (${comments.length})`,
+    ""
+  ];
+  if (comments.length === 0) {
+    lines.push("_No comments yet._", "");
+  }
+  for (const comment of comments) {
+    lines.push(
+      `### @${comment.author} \xB7 ${isoDate(comment.createdAt)}`,
+      "",
+      comment.body.trim() ? neutralizeMarkers(comment.body.trim()) : "_Empty comment._",
+      ""
+    );
+  }
+  lines.push(SYNC_END);
+  return lines.join("\n");
+}
+var IssueNoteSync = class {
+  constructor(plugin) {
+    this.plugin = plugin;
+  }
+  get app() {
+    return this.plugin.app;
+  }
+  /** The repo and issue number a note was imported from, or null. */
+  getIssueRef(file) {
+    var _a, _b;
+    if (file.extension !== "md")
+      return null;
+    const fm = (_a = this.app.metadataCache.getFileCache(file)) == null ? void 0 : _a.frontmatter;
+    if (!fm)
+      return null;
+    const repo = fm.github_repo;
+    const num = typeof fm.github_issue === "number" ? fm.github_issue : parseInt(String((_b = fm.github_issue) != null ? _b : ""), 10);
+    if (typeof repo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(repo.trim()) || !Number.isInteger(num) || num <= 0) {
+      return null;
+    }
+    return { repo: repo.trim(), number: num };
+  }
+  /** Every note in the vault that was imported from a GitHub issue. */
+  findAllIssueNotes() {
+    return this.app.vault.getMarkdownFiles().filter((f) => this.getIssueRef(f) !== null);
+  }
+  findNote(ref) {
+    const repo = ref.repo.toLowerCase();
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      const existing = this.getIssueRef(file);
+      if (existing && existing.number === ref.number && existing.repo.toLowerCase() === repo) {
+        return file;
+      }
+    }
+    return null;
+  }
+  /**
+   * Imports an issue as a new note, or refreshes the existing note for that
+   * issue. Returns the note, or null when GitHub could not be read.
+   */
+  async importIssue(ref) {
+    const existing = this.findNote(ref);
+    if (existing) {
+      const ok = await this.refreshFile(existing, false);
+      if (ok)
+        new import_obsidian9.Notice(`Updated existing note for ${ref.repo}#${ref.number}.`);
+      return ok ? existing : null;
+    }
+    let issue;
+    let comments;
+    try {
+      [issue, comments] = await this.fetch(ref);
+    } catch (err) {
+      new import_obsidian9.Notice(`Could not import ${ref.repo}#${ref.number}: ${err.message}`);
+      return null;
+    }
+    const folder = await this.ensureFolder(this.plugin.settings.issueNotesFolder);
+    const repoName = ref.repo.split("/")[1];
+    const baseName = safeFileName(`${repoName} ${ref.number} ${issue.title}`) || `${repoName} ${ref.number}`;
+    const path = this.uniquePath(folder, baseName);
+    const content = `${buildSyncedBlock(ref.repo, issue, comments)}
+
+${USER_NOTES_HINT}
+`;
+    const file = await this.app.vault.create(path, content);
+    await this.writeFrontmatter(file, ref, issue, comments);
+    new import_obsidian9.Notice(`Imported ${ref.repo}#${ref.number} as a note.`);
+    return file;
+  }
+  /** Re-fetches the issue behind a note and replaces only the synced block. */
+  async refreshFile(file, notify) {
+    const ref = this.getIssueRef(file);
+    if (!ref) {
+      if (notify)
+        new import_obsidian9.Notice("This note was not imported from a GitHub issue.");
+      return false;
+    }
+    let issue;
+    let comments;
+    try {
+      [issue, comments] = await this.fetch(ref);
+    } catch (err) {
+      new import_obsidian9.Notice(`Could not refresh ${ref.repo}#${ref.number}: ${err.message}`);
+      return false;
+    }
+    const block = buildSyncedBlock(ref.repo, issue, comments);
+    await this.app.vault.process(file, (data) => {
+      const start = data.indexOf(SYNC_START);
+      const end = start >= 0 ? data.indexOf(SYNC_END, start) : -1;
+      if (start >= 0 && end >= 0) {
+        return data.slice(0, start) + block + data.slice(end + SYNC_END.length);
+      }
+      return `${data.replace(/\s*$/, "")}
+
+${block}
+`;
+    });
+    await this.writeFrontmatter(file, ref, issue, comments);
+    if (notify)
+      new import_obsidian9.Notice(`Refreshed ${ref.repo}#${ref.number}.`);
+    return true;
+  }
+  async refreshAll() {
+    const files = this.findAllIssueNotes();
+    if (files.length === 0) {
+      new import_obsidian9.Notice('No GitHub issue notes found. Use "Import GitHub issue as note" first.');
+      return;
+    }
+    new import_obsidian9.Notice(`Refreshing ${files.length} issue note${files.length === 1 ? "" : "s"}...`);
+    let ok = 0;
+    for (const file of files) {
+      if (await this.refreshFile(file, false))
+        ok++;
+    }
+    const failed = files.length - ok;
+    new import_obsidian9.Notice(`Refreshed ${ok} issue note${ok === 1 ? "" : "s"}${failed ? `, ${failed} failed` : ""}.`);
+  }
+  async fetch(ref) {
+    const api = this.plugin.githubAPI;
+    return Promise.all([
+      api.getIssueFresh(ref.repo, ref.number),
+      api.getIssueComments(ref.repo, ref.number)
+    ]);
+  }
+  async writeFrontmatter(file, ref, issue, comments) {
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      fm.github_repo = ref.repo;
+      fm.github_issue = ref.number;
+      fm.github_type = issue.isPullRequest ? "pull_request" : "issue";
+      fm.github_title = oneLine(issue.title);
+      fm.github_url = issue.url;
+      fm.github_state = issue.state;
+      fm.github_author = issue.author;
+      fm.github_labels = issue.labels.map((l) => l.name);
+      fm.github_assignees = issue.assignees;
+      fm.github_comments = comments.length;
+      fm.github_created = issue.createdAt;
+      fm.github_updated = issue.updatedAt;
+      fm.github_synced = new Date().toISOString();
+    });
+  }
+  /** Creates the folder (and any parents) if needed; returns its normalized path ("" for the vault root). */
+  async ensureFolder(folderSetting) {
+    const trimmed = folderSetting.trim().replace(/^\/+|\/+$/g, "");
+    if (!trimmed)
+      return "";
+    const folder = (0, import_obsidian9.normalizePath)(trimmed);
+    let current = "";
+    for (const part of folder.split("/")) {
+      current = current ? `${current}/${part}` : part;
+      const existing = this.app.vault.getAbstractFileByPath(current);
+      if (!existing) {
+        await this.app.vault.createFolder(current);
+      } else if (!(existing instanceof import_obsidian9.TFolder)) {
+        throw new Error(`"${current}" exists and is not a folder.`);
+      }
+    }
+    return folder;
+  }
+  uniquePath(folder, baseName) {
+    const prefix = folder ? `${folder}/` : "";
+    let path = (0, import_obsidian9.normalizePath)(`${prefix}${baseName}.md`);
+    for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) {
+      path = (0, import_obsidian9.normalizePath)(`${prefix}${baseName} (${i}).md`);
+    }
+    return path;
+  }
+};
+var ImportIssueModal = class extends import_obsidian9.Modal {
+  constructor(app, plugin) {
+    super(app);
+    this.value = "";
+    this.busy = false;
+    this.plugin = plugin;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    new import_obsidian9.Setting(contentEl).setName("Import GitHub issue as note").setHeading();
+    const activeRepo = this.plugin.getActiveRepo();
+    contentEl.createEl("p", {
+      text: activeRepo ? `Enter an issue or pull request number from ${activeRepo}, an owner/repo#number reference, or a GitHub URL.` : "Enter an owner/repo#number reference or a GitHub issue or pull request URL.",
+      cls: "setting-item-description"
+    });
+    const feedbackEl = contentEl.createEl("p", { cls: "arcadia-hub-error" });
+    new import_obsidian9.Setting(contentEl).setName("Issue").addText((text) => {
+      text.setPlaceholder(activeRepo ? "#123" : "Owner/repo#123").onChange((v) => {
+        this.value = v;
+      });
+      text.inputEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void this.submit(feedbackEl);
+        }
+      });
+      window.setTimeout(() => text.inputEl.focus(), 0);
+    });
+    new import_obsidian9.Setting(contentEl).addButton(
+      (btn) => btn.setButtonText("Import").setCta().onClick(() => {
+        void this.submit(feedbackEl);
+      })
+    );
+    contentEl.createEl("p", {
+      text: `Notes are saved in "${this.plugin.settings.issueNotesFolder || "the vault root"}". Run "Refresh GitHub issue note" later to pull new comments; your own notes below the synced block are kept.`,
+      cls: "setting-item-description"
+    });
+  }
+  async submit(feedbackEl) {
+    if (this.busy)
+      return;
+    const ref = parseIssueRef(this.value, this.plugin.getActiveRepo());
+    if (!ref) {
+      feedbackEl.setText("Could not read that reference. Try #123, owner/repo#123, or a github.com issue URL.");
+      return;
+    }
+    this.busy = true;
+    feedbackEl.setText("Importing...");
+    try {
+      const file = await this.plugin.issueNotes.importIssue(ref);
+      if (file) {
+        this.close();
+        await this.plugin.openFile(file);
+      } else {
+        feedbackEl.setText("Import failed. See the notice for details.");
+      }
+    } catch (err) {
+      feedbackEl.setText(`Import failed: ${err.message}`);
+    } finally {
+      this.busy = false;
+    }
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
 // src/main.ts
-var ArcadiaHubPlugin = class extends import_obsidian7.Plugin {
+var ArcadiaHubPlugin = class extends import_obsidian10.Plugin {
   constructor() {
     super(...arguments);
     this.settings = DEFAULT_SETTINGS;
     this.githubAPI = new GitHubAPI("");
+    this.issueNotes = new IssueNoteSync(this);
     /** Repo picked in the Repos tab this session; empty means "use the default repo". */
     this.activeRepo = "";
     this.refreshInterval = null;
     this.configuredRefreshMinutes = -1;
+    this.offlineNoticeShown = false;
+    this.licenseCheck = null;
   }
   async onload() {
     await this.loadSettings();
@@ -1382,7 +2400,7 @@ var ArcadiaHubPlugin = class extends import_obsidian7.Plugin {
       id: "create-issue-from-note",
       name: "Create issue from note",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian10.MarkdownView);
         if (!view)
           return false;
         if (checking)
@@ -1395,14 +2413,80 @@ var ArcadiaHubPlugin = class extends import_obsidian7.Plugin {
         return true;
       }
     });
+    this.addCommand({
+      id: "view-actions-runs",
+      name: "View GitHub Actions runs",
+      callback: () => {
+        void this.activateView("actions");
+      }
+    });
+    this.addCommand({
+      id: "open-repo-overview",
+      name: "Open multi-repo overview",
+      callback: () => {
+        void this.activateView("overview");
+      }
+    });
+    this.addCommand({
+      id: "import-issue-as-note",
+      name: "Import GitHub issue as note",
+      callback: () => {
+        if (!this.requirePremium(PREMIUM_FEATURES.issueNotes))
+          return;
+        new ImportIssueModal(this.app, this).open();
+      }
+    });
+    this.addCommand({
+      id: "refresh-issue-note",
+      name: "Refresh GitHub issue note",
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !this.issueNotes.getIssueRef(file))
+          return false;
+        if (checking)
+          return true;
+        if (!this.requirePremium(PREMIUM_FEATURES.issueNotes))
+          return true;
+        void this.issueNotes.refreshFile(file, true);
+        return true;
+      }
+    });
+    this.addCommand({
+      id: "refresh-all-issue-notes",
+      name: "Refresh all GitHub issue notes",
+      callback: () => {
+        if (!this.requirePremium(PREMIUM_FEATURES.issueNotes))
+          return;
+        void this.issueNotes.refreshAll();
+      }
+    });
     this.setupAutoRefresh();
     this.app.workspace.onLayoutReady(() => {
-      void this.refreshLicenseState();
+      void this.refreshLicenseIfStale();
     });
+    this.registerInterval(
+      window.setInterval(() => {
+        void this.refreshLicenseIfStale();
+      }, LICENSE_RECHECK_INTERVAL)
+    );
   }
   async loadSettings() {
     const stored = await this.loadData();
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, stored);
+    const settings = Object.assign({}, DEFAULT_SETTINGS, stored);
+    delete settings.isPro;
+    const status = settings.licenseStatus;
+    if (status && status.valid && status.lastValidated === void 0) {
+      settings.licenseStatus = { ...status, lastValidated: status.lastChecked, lastChecked: 0 };
+    }
+    if (!Array.isArray(settings.overviewRepos))
+      settings.overviewRepos = [];
+    settings.overviewRepos = settings.overviewRepos.filter(
+      (r) => typeof r === "string" && r.trim().length > 0
+    );
+    if (typeof settings.issueNotesFolder !== "string") {
+      settings.issueNotesFolder = DEFAULT_SETTINGS.issueNotesFolder;
+    }
+    this.settings = settings;
   }
   async saveSettings() {
     await this.saveData(this.settings);
@@ -1410,6 +2494,20 @@ var ArcadiaHubPlugin = class extends import_obsidian7.Plugin {
     if (this.settings.autoRefreshMinutes !== this.configuredRefreshMinutes) {
       this.setupAutoRefresh();
     }
+  }
+  /** True when a valid license (or one within the offline grace period) is stored. */
+  isPremium() {
+    return isPremiumActive(this.settings);
+  }
+  /**
+   * Returns true when premium features are available. Otherwise shows
+   * the upgrade modal naming the feature and returns false.
+   */
+  requirePremium(featureName, onUnlock) {
+    if (this.isPremium())
+      return true;
+    new PremiumModal(this.app, this, featureName, onUnlock).open();
+    return false;
   }
   getActiveRepo() {
     return this.activeRepo || this.settings.defaultRepo;
@@ -1446,43 +2544,78 @@ var ArcadiaHubPlugin = class extends import_obsidian7.Plugin {
     }
     await this.app.workspace.revealLeaf(leaf);
     if (tab && leaf.view instanceof HubView) {
-      await leaf.view.setTab(tab);
+      await leaf.view.setTab(tab, true);
     }
   }
+  /** Opens a note in a new tab. */
+  async openFile(file) {
+    const leaf = this.app.workspace.getLeaf("tab");
+    await leaf.openFile(file);
+  }
+  /** Revalidates the stored license key only when the cached status is stale. */
+  async refreshLicenseIfStale() {
+    if (!this.settings.licenseKey.trim())
+      return;
+    const status = this.settings.licenseStatus;
+    if (status && isCacheValid(status))
+      return;
+    await this.refreshLicense();
+  }
   /**
-   * Revalidates the stored license key in the background.
-   * Fails soft when the license server is unreachable: a previously
-   * validated license keeps working for the offline grace period.
+   * Validates the stored license key now. A network failure keeps the last
+   * successful validation and applies the 14-day offline grace period; it
+   * never deactivates a previously valid license outright.
    */
-  async refreshLicenseState() {
+  refreshLicense() {
+    if (!this.licenseCheck) {
+      this.licenseCheck = this.doRefreshLicense().finally(() => {
+        this.licenseCheck = null;
+      });
+    }
+    return this.licenseCheck;
+  }
+  async doRefreshLicense() {
+    var _a, _b;
     const key = this.settings.licenseKey.trim();
-    if (!key)
-      return;
-    const cached = this.settings.licenseStatus;
-    if (cached && cached.valid && isCacheValid(cached))
-      return;
-    const result = await validateLicense(key);
-    if (result.offline) {
-      if (this.settings.isPro && cached && cached.valid && !isWithinOfflineGrace(cached)) {
-        this.settings.isPro = false;
+    if (!key) {
+      if (this.settings.licenseStatus) {
+        this.settings.licenseStatus = null;
         await this.saveData(this.settings);
-        new import_obsidian7.Notice(
-          "Arcadia Hub: the license server has been unreachable for over 14 days. Premium features are paused until the license can be revalidated."
-        );
       }
-      return;
+      return null;
     }
-    if (!result.status)
-      return;
-    const wasPro = this.settings.isPro;
-    this.settings.licenseStatus = result.status;
-    this.settings.isPro = result.status.valid;
+    const wasPremium = this.isPremium();
+    const previous = this.settings.licenseStatus;
+    const status = await validateLicense(key);
+    if (this.settings.licenseKey.trim() !== key)
+      return this.settings.licenseStatus;
+    if (status.offline && previous) {
+      status.lastValidated = (_a = previous.lastValidated) != null ? _a : previous.valid ? previous.lastChecked : void 0;
+      status.customerEmail = previous.customerEmail;
+      status.expiresAt = previous.expiresAt;
+      status.instanceId = previous.instanceId;
+    }
+    this.settings.licenseStatus = status;
     await this.saveData(this.settings);
-    if (wasPro && !result.status.valid) {
-      new import_obsidian7.Notice(
-        "Arcadia Hub: your license is no longer valid. Premium features are disabled."
-      );
+    if (status.offline) {
+      if (!this.offlineNoticeShown && status.lastValidated) {
+        this.offlineNoticeShown = true;
+        const expiry = graceExpiryDate(status);
+        if (this.isPremium() && expiry) {
+          new import_obsidian10.Notice(`Arcadia Hub: license server unreachable. Premium features stay active until ${expiry.toLocaleDateString()}.`);
+        } else {
+          new import_obsidian10.Notice("Arcadia Hub: the license server has been unreachable for over 14 days. Premium features are paused until the license can be revalidated.");
+        }
+      }
+    } else {
+      this.offlineNoticeShown = false;
+      if (wasPremium && !status.valid) {
+        new import_obsidian10.Notice(`Arcadia Hub: your license is no longer valid (${(_b = status.message) != null ? _b : "invalid or expired"}). Premium features are disabled.`);
+      }
     }
+    if (wasPremium !== this.isPremium())
+      void this.refreshHubView(false);
+    return status;
   }
   setupAutoRefresh() {
     if (this.refreshInterval !== null) {

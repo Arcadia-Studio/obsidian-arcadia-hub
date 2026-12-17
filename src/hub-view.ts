@@ -4,20 +4,49 @@ import { HubTab } from "./types";
 import { IssuesView } from "./github/issues-view";
 import { PRView } from "./github/pr-view";
 import { ReposView } from "./github/repos-view";
+import { ActionsView } from "./github/actions-view";
+import { OverviewView } from "./github/overview-view";
+import { PremiumModal } from "./premium-modal";
+import { PREMIUM_FEATURES } from "./premium";
 
 export const HUB_VIEW_TYPE = "arcadia-hub-view";
+
+interface TabDef {
+	label: string;
+	value: HubTab;
+	/** Premium feature name, or undefined for free tabs. */
+	premium?: string;
+	/** One-line description shown on the locked panel. */
+	pitch?: string;
+}
+
+const TABS: TabDef[] = [
+	{ label: "Issues", value: "issues" },
+	{ label: "PRs", value: "prs" },
+	{ label: "Repos", value: "repos" },
+	{
+		label: "Actions",
+		value: "actions",
+		premium: PREMIUM_FEATURES.actions,
+		pitch: "See recent GitHub Actions workflow runs for the active repository, with status, branch, trigger, and a link to each run. Filter by failed or running runs and by branch.",
+	},
+	{
+		label: "Overview",
+		value: "overview",
+		premium: PREMIUM_FEATURES.overview,
+		pitch: "Watch up to 20 repositories at once: open issues, open pull requests, last push, and the most recently updated issue or pull request for each.",
+	},
+];
 
 export class HubView extends ItemView {
 	plugin: ArcadiaHubPlugin;
 	private activeTab: HubTab = "issues";
 	private contentArea: HTMLElement | null = null;
+	private tabBar: HTMLElement | null = null;
 	private repoDisplay: HTMLElement | null = null;
 	private statusDot: HTMLElement | null = null;
 	/** Owns everything the current tab renders (e.g. Markdown children); replaced on every render. */
 	private tabComponent: Component | null = null;
-	private issuesView: IssuesView | null = null;
-	private prView: PRView | null = null;
-	private reposView: ReposView | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: ArcadiaHubPlugin) {
 		super(leaf);
@@ -66,23 +95,7 @@ export class HubView extends ItemView {
 		this.renderHeaderState();
 
 		// Tab bar
-		const tabBar = container.createDiv({ cls: "arcadia-hub-tab-bar" });
-		const tabs: Array<{ label: string; value: HubTab }> = [
-			{ label: "Issues", value: "issues" },
-			{ label: "Pull requests", value: "prs" },
-			{ label: "Repos", value: "repos" },
-		];
-
-		for (const tab of tabs) {
-			const tabBtn = tabBar.createEl("button", {
-				text: tab.label,
-				cls: `arcadia-hub-tab ${this.activeTab === tab.value ? "is-active" : ""}`,
-				attr: { "data-tab": tab.value },
-			});
-			tabBtn.addEventListener("click", () => {
-				void this.setTab(tab.value);
-			});
-		}
+		this.tabBar = container.createDiv({ cls: "arcadia-hub-tab-bar" });
 
 		// Content area
 		this.contentArea = container.createDiv({ cls: "arcadia-hub-content" });
@@ -90,14 +103,41 @@ export class HubView extends ItemView {
 		await this.renderActiveTab();
 	}
 
-	async setTab(tab: HubTab): Promise<void> {
+	/**
+	 * Switches tabs. When a free user opens a premium tab themselves, the
+	 * upgrade modal names the feature; background re-renders never pop it up.
+	 */
+	async setTab(tab: HubTab, userInitiated = false): Promise<void> {
 		this.activeTab = tab;
-		this.containerEl
-			.querySelectorAll<HTMLElement>(".arcadia-hub-tab")
-			.forEach((btn) => {
-				btn.toggleClass("is-active", btn.dataset.tab === tab);
-			});
+		const def = TABS.find((t) => t.value === tab);
+		if (userInitiated && def?.premium && !this.plugin.isPremium()) {
+			new PremiumModal(this.app, this.plugin, def.premium, () => {
+				void this.renderActiveTab();
+			}).open();
+		}
 		await this.renderActiveTab();
+	}
+
+	private renderTabBar(): void {
+		const tabBar = this.tabBar;
+		if (!tabBar) return;
+		tabBar.empty();
+		const premium = this.plugin.isPremium();
+		for (const tab of TABS) {
+			const tabBtn = tabBar.createEl("button", {
+				cls: `arcadia-hub-tab ${this.activeTab === tab.value ? "is-active" : ""}`,
+				attr: { "data-tab": tab.value },
+			});
+			tabBtn.createSpan({ text: tab.label });
+			if (tab.premium && !premium) {
+				const lock = tabBtn.createSpan({ cls: "arcadia-hub-tab-lock" });
+				setIcon(lock, "lock");
+				tabBtn.setAttribute("aria-label", `${tab.premium} (Premium)`);
+			}
+			tabBtn.addEventListener("click", () => {
+				void this.setTab(tab.value, true);
+			});
+		}
 	}
 
 	/**
@@ -125,28 +165,58 @@ export class HubView extends ItemView {
 		}
 	}
 
+	private renderLocked(def: TabDef): void {
+		const area = this.contentArea;
+		if (!area || !def.premium) return;
+		const panel = area.createDiv({ cls: "arcadia-hub-locked" });
+		const icon = panel.createDiv({ cls: "arcadia-hub-locked-icon" });
+		setIcon(icon, "lock");
+		panel.createEl("p", { text: `${def.premium} is a premium feature.`, cls: "arcadia-hub-locked-title" });
+		if (def.pitch) panel.createEl("p", { text: def.pitch, cls: "arcadia-hub-muted" });
+		const btn = panel.createEl("button", { text: "Unlock premium", cls: "arcadia-hub-btn arcadia-hub-btn-primary" });
+		btn.addEventListener("click", () => {
+			const premiumName = def.premium ?? "";
+			new PremiumModal(this.app, this.plugin, premiumName, () => {
+				void this.renderActiveTab();
+			}).open();
+		});
+	}
+
 	private async renderActiveTab(): Promise<void> {
 		if (!this.contentArea) return;
 		this.contentArea.empty();
 		this.renderHeaderState();
+		this.renderTabBar();
 
 		// Unload whatever the previous tab rendered before building the new one
 		if (this.tabComponent) this.removeChild(this.tabComponent);
 		const tabComponent = this.addChild(new Component());
 		this.tabComponent = tabComponent;
 
+		const def = TABS.find((t) => t.value === this.activeTab);
+		if (def?.premium && !this.plugin.isPremium()) {
+			this.renderLocked(def);
+			return;
+		}
+
 		switch (this.activeTab) {
 			case "issues":
-				this.issuesView = new IssuesView(this.plugin, this.contentArea, tabComponent);
-				await this.issuesView.render();
+				await new IssuesView(this.plugin, this.contentArea, tabComponent).render();
 				break;
 			case "prs":
-				this.prView = new PRView(this.plugin, this.contentArea, tabComponent);
-				await this.prView.render();
+				await new PRView(this.plugin, this.contentArea, tabComponent).render();
 				break;
 			case "repos":
-				this.reposView = new ReposView(this.plugin, this.contentArea, tabComponent);
-				await this.reposView.render();
+				await new ReposView(this.plugin, this.contentArea, tabComponent).render();
+				break;
+			case "actions":
+				await new ActionsView(this.plugin, this.contentArea, tabComponent).render();
+				break;
+			case "overview":
+				await new OverviewView(this.plugin, this.contentArea, tabComponent, (repo) => {
+					this.activeTab = "issues";
+					this.plugin.setActiveRepo(repo);
+				}).render();
 				break;
 		}
 	}
@@ -158,10 +228,8 @@ export class HubView extends ItemView {
 
 	async onClose(): Promise<void> {
 		// Child components (including tabComponent) are unloaded with the view
-		this.issuesView = null;
-		this.prView = null;
-		this.reposView = null;
 		this.contentArea = null;
+		this.tabBar = null;
 		this.repoDisplay = null;
 		this.statusDot = null;
 		this.tabComponent = null;

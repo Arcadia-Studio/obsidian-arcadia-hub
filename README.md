@@ -4,7 +4,7 @@ Arcadia Hub puts your GitHub workflow inside Obsidian. Browse repositories, tria
 
 ![Arcadia Hub](docs/screenshot.png)
 
-![Version](https://img.shields.io/badge/version-1.0.8-blue)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 ![Obsidian](https://img.shields.io/badge/Obsidian-1.7.2+-purple)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -19,11 +19,33 @@ Arcadia Hub puts your GitHub workflow inside Obsidian. Browse repositories, tria
 | Pull request dashboard with state and review status | Yes | Yes |
 | Create a GitHub issue from the current note | Yes | Yes |
 | Auto-refresh on a configurable interval | Yes | Yes |
-| Claude Code bridge (in development) | No | Yes |
-| Audio notebook sync (in development) | No | Yes |
-| AI router (in development) | No | Yes |
+| Actions view: recent workflow runs for the active repo with status, branch, trigger, and a link to each run; filter by failed, running, or branch | No | Yes |
+| Multi-repo overview: open issues, open pull requests, last push, and latest updated issue or PR across up to 20 repos you choose | No | Yes |
+| Issue-to-note sync: import an issue or PR (title, body, labels, comments) as a note with frontmatter, and refresh it later | No | Yes |
 
-The entire GitHub module is free. Premium covers the additional modules listed in settings, which are in development and will ship in future releases. Buying now supports development and unlocks them on arrival.
+The GitHub module above is free forever. Premium features appear as locked tabs and commands; opening one without a license shows which premium feature it is and how to unlock it.
+
+### Premium features in detail
+
+**Actions view.** The Actions tab lists the 30 most recent GitHub Actions workflow runs for the active repository: workflow name and run number, the commit or PR title, status or conclusion, branch, trigger event, who started it, and when. A summary line counts passed, failed, and running runs. Filter by failed or running runs, or by branch. Each run links to its page on GitHub.
+
+**Multi-repo overview.** The Overview tab shows the repositories you choose (add them in the tab or in settings, up to 20): open issue count, open pull request count, last push, and the most recently updated issue or pull request with a link. Repositories are sorted by latest activity. Click a repository name to make it the active repo and jump to its issues.
+
+**Issue-to-note sync.** Run "Import GitHub issue as note" and enter `#123`, `owner/repo#123`, or a GitHub issue or pull request URL, or press "Save as note" on an expanded issue in the Issues tab. The note gets frontmatter (`github_repo`, `github_issue`, `github_type`, `github_title`, `github_url`, `github_state`, `github_author`, `github_labels`, `github_assignees`, `github_comments`, `github_created`, `github_updated`, `github_synced`) and a synced block with the title, body, and every comment. "Refresh GitHub issue note" updates the open note; "Refresh all GitHub issue notes" updates every imported note. Refreshing replaces only the synced block and the `github_` frontmatter fields, so your own notes and other properties are kept. Importing an issue that already has a note refreshes that note instead of making a duplicate.
+
+## Commands
+
+| Command | Plan |
+|---|---|
+| Open hub | Free |
+| View GitHub issues | Free |
+| View pull requests | Free |
+| Create issue from note | Free |
+| View GitHub Actions runs | Premium |
+| Open multi-repo overview | Premium |
+| Import GitHub issue as note | Premium |
+| Refresh GitHub issue note | Premium |
+| Refresh all GitHub issue notes | Premium |
 
 ## Install
 
@@ -44,11 +66,12 @@ Community Plugins listing is pending review. Until it is approved, install with 
 ## Quick start
 
 1. Generate a GitHub personal access token with `repo` scope at [github.com/settings/tokens](https://github.com/settings/tokens)
+   (with a fine-grained token, grant Metadata read, Issues read and write, Pull requests read, and Actions read for the Premium Actions view)
 2. Open Settings > Arcadia Hub and paste the token
 3. Set your default repository in `owner/repo` format
 4. Open the hub from the ribbon icon (git branch) or the "Open hub" command
 
-From there: the Issues tab lists open issues with label filtering and pagination, the Pull requests tab shows PR state and review status, and the Repos tab lets you switch the active repository. Run "Create issue from note" in any note to open a pre-filled issue form (selected text becomes the body; with no selection, the full note is used).
+From there: the Issues tab lists open issues with label filtering and pagination, the PRs tab shows pull request state and review status, and the Repos tab lets you switch the active repository. With Premium, the Actions and Overview tabs unlock. Run "Create issue from note" in any note to open a pre-filled issue form (selected text becomes the body; with no selection, the full note is used).
 
 ## Settings
 
@@ -59,18 +82,20 @@ From there: the Issues tab lists open issues with label filtering and pagination
 | Show closed issues | Include closed issues in the issues list | off |
 | Issues per page | Number of issues loaded per page (1 to 100) | 25 |
 | Auto-refresh interval | Minutes between automatic refreshes; 0 disables | 0 |
+| Overview repositories | Premium: repositories in the multi-repo overview, one `owner/repo` per line (up to 20) | empty |
+| Issue notes folder | Premium: folder for imported issue notes; empty means the vault root | GitHub issues |
 | License key | Premium license key with a validate button | empty |
 
 ## Pricing
 
-The GitHub module is free, with no account beyond your own GitHub token. Premium modules require a one-time license from [arcadia-studio.lemonsqueezy.com](https://arcadia-studio.lemonsqueezy.com).
+The GitHub module is free, with no account beyond your own GitHub token. Premium (Actions view, multi-repo overview, issue-to-note sync) is a subscription from [arcadia-studio.lemonsqueezy.com](https://arcadia-studio.lemonsqueezy.com). If the subscription ends, the premium features lock again and everything free keeps working; notes you already imported stay in your vault.
 
-To activate: Settings > Arcadia Hub > License key > Validate. Licenses are validated against the Lemon Squeezy API. Once validated, premium keeps working for up to 14 days without a connection to the license server, so an offline stretch never locks you out.
+To activate: Settings > Arcadia Hub > License key > Validate, or enter the key in the dialog that opens from any premium feature. Keys are checked against the Lemon Squeezy API, must belong to Arcadia Hub, and are rechecked once a day. If the license server cannot be reached, a previously validated license keeps working for up to 14 days.
 
 ## Network use and privacy
 
-- The plugin calls the GitHub API (`api.github.com`) to list repositories, issues, and pull requests, and to create issues. Your token is sent only to GitHub and stored only in your vault's plugin settings.
-- License validation calls the Lemon Squeezy API (`api.lemonsqueezy.com`) and sends only the license key you enter.
+- GitHub calls go only to the GitHub REST API (`api.github.com`), authenticated with your own personal access token. The plugin reads repositories, issues, comments, pull requests, and Actions workflow runs, and creates issues when you ask it to. Your token is sent only to GitHub and stored only in your vault's plugin settings.
+- License checks call the Lemon Squeezy API (`api.lemonsqueezy.com`) and send only the license key.
 - No telemetry, no analytics, no other network calls.
 
 ## Support
